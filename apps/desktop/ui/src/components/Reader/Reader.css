@@ -268,8 +268,32 @@
   margin-top: var(--space-5);
 }
 
+/* The app's own rules around the message's frame: whatever the message styles, it stays in this box and under the app. */
 .message-html__page {
+  position: relative;
+  min-width: 0;
+  overflow: clip;
   border-radius: var(--radius-md);
+  contain: paint;
+  isolation: isolate;
+}
+
+.message-html__page[data-grain]:not([data-plain])::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--grain-image) 0 0 / 200px 200px;
+  opacity: var(--mail-grain-opacity);
+  mix-blend-mode: multiply;
+  pointer-events: none;
+}
+
+.message-html__frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
 }
 
 .message-html__blocked {

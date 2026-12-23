@@ -60,17 +60,17 @@ describe('a message with HTML and attachments', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Billing/ }))
     fireEvent.click(await screen.findByText('Your invoice for November is ready'))
     const reader = screen.getByRole('region', { name: 'Reader' })
-    const page = await within(reader).findByRole('document', { name: 'The message' })
-    // Drawn in its own shadow root, sealed: the remote picture keeps no live address until allowed.
-    await waitFor(() => expect(page.shadowRoot?.querySelector('.mail-body h1')?.textContent).toBe('Your invoice is ready'))
-    expect(page.shadowRoot?.querySelector('img[data-blocked-src]')?.getAttribute('src')).toBeNull()
-    expect(page.hasAttribute('data-plain')).toBe(false)
+    const page = (await within(reader).findByTitle<HTMLIFrameElement>('The message')).contentDocument
+    // Drawn in a frame of its own, sealed: the remote picture keeps no live address until allowed.
+    await waitFor(() => expect(page?.querySelector('.mail-body h1')?.textContent).toBe('Your invoice is ready'))
+    expect(page?.querySelector('img[data-blocked-src]')?.getAttribute('src')).toBeNull()
+    expect(page?.documentElement.hasAttribute('data-plain')).toBe(false)
     expect(within(reader).getByText('1 remote image is blocked, so the sender cannot tell you opened this.')).toBeTruthy()
     fireEvent.click(within(reader).getByRole('button', { name: 'Load images' }))
-    await waitFor(() => expect(within(reader).getByRole('document', { name: 'The message' }).shadowRoot?.querySelector('img')?.getAttribute('src')).toBe('https://stripe.example/logo.png'))
+    await waitFor(() => expect(within(reader).getByTitle<HTMLIFrameElement>('The message').contentDocument?.querySelector('img')?.getAttribute('src')).toBe('https://stripe.example/logo.png'))
     expect(within(reader).getByRole('button', { name: 'Preview INV-2026-11.pdf' })).toBeTruthy()
     fireEvent.click(within(reader).getByRole('button', { name: 'Show as text' }))
-    expect(within(reader).queryByRole('document', { name: 'The message' })).toBeNull()
+    expect(within(reader).queryByTitle('The message')).toBeNull()
   })
 })
 

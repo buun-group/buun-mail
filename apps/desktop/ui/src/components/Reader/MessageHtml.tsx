@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { openExternal } from '../../api/client'
 import { IconShield } from '../../icons'
-import { sealDocument } from '../../lib/sealHtml'
+import { blockedCount, framePolicy, linkAddress, sealDocument } from '../../lib/sealHtml'
 import { tokenize } from '../../lib/tokens'
 import type { CopyKind } from '../../lib/tokens'
 import { SelectionCopyButton } from '../Copy/SelectionCopy'
@@ -33,19 +33,29 @@ export interface HtmlMenu {
 const GAP = 8
 
 /**
- * The message's own look, inside its shadow root. A designed message sits on paper (soft in dark mode, with the grain
- * when it is on); a plain one takes the app's colours. Fixed-position content stays inside the box (`contain`).
+ * What the frame may do. Never open a window, submit a form or move the app's window to another page. The app reaches
+ * in to draw the message and to hear clicks, so the frame keeps the app's origin, and no script may ever run in it:
+ * Chromium enforces that here, by the sandbox. WebKit then also refuses the app's own listeners inside the frame, so
+ * there the frame's content policy (`script-src 'none'`, see `framePolicy`) is what stops scripts.
+ */
+const SANDBOX = /Chrome\//u.test(navigator.userAgent) ? 'allow-same-origin' : 'allow-same-origin allow-scripts'
+
+/** The app's tokens the message's look uses, handed into the frame, which inherits none. */
+const TOKENS = ['--mail-paper', '--mail-ink', '--mail-link', '--mail-edge', '--text-primary', '--text-base', '--brand-text', '--radius-md']
+
+/**
+ * The message's own look, inside its frame. A designed message sits on paper (soft in dark mode); a plain one takes the
+ * app's colours.
  */
 const BASE_CSS = `
-:host { display: block; position: relative; contain: layout paint style; isolation: isolate; border-radius: var(--radius-md); }
-.mail-body { position: relative; padding: 20px; overflow-x: auto; font: 15px/1.55 system-ui, sans-serif; overflow-wrap: anywhere; color: var(--mail-ink); background: var(--mail-paper); border-radius: inherit; box-shadow: inset 0 0 0 1px var(--mail-edge); }
+body { margin: 0; }
+.mail-body { position: relative; padding: 20px; overflow-x: auto; font: 15px/1.55 system-ui, sans-serif; overflow-wrap: anywhere; color: var(--mail-ink); background: var(--mail-paper); border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--mail-edge); }
 .mail-body img { max-width: 100%; height: auto; }
 .mail-body a { color: var(--mail-link); }
 .mail-body > :first-child { margin-top: 0; }
 .mail-body > :last-child { margin-bottom: 0; }
-:host([data-plain]) .mail-body { padding: 0; color: var(--text-primary); background: transparent; box-shadow: none; font-size: var(--text-base); }
-:host([data-plain]) .mail-body a { color: var(--brand-text); }
-:host([data-grain]:not([data-plain])) .mail-body::after { content: ''; position: absolute; inset: 0; border-radius: inherit; background: var(--grain-image) 0 0 / 200px 200px; opacity: var(--mail-grain-opacity); mix-blend-mode: multiply; pointer-events: none; }
+html[data-plain] .mail-body { padding: 0; color: var(--text-primary); background: transparent; box-shadow: none; font-size: var(--text-base); }
+html[data-plain] .mail-body a { color: var(--brand-text); }
 `
 
 /** True when the message sets no colours or backgrounds of its own, so it can be drawn in the app's colours. */
@@ -55,21 +65,117 @@ function isPlain(page: Document): boolean {
   return ![...page.querySelectorAll('*')].some((element) => element.hasAttribute('bgcolor') || element.hasAttribute('background') || element.localName === 'font' || styled(element.getAttribute('style')))
 }
 
-/** The message's own CSS with its `html` and `body` rules pointed at the box, since a shadow root has neither. */
+/** The message's own CSS with its `body` rules pointed at the box it is drawn in. */
 function scopedCss(css: string): string {
-  return css.replace(/(^|[\s,>+~}])html(?=[\s,{.:#[>+~])/gu, '$1:host').replace(/(^|[\s,>+~}])body(?=[\s,{.:#[>+~])/gu, '$1.mail-body')
+  return css.replace(/(^|[\s,>+~}])body(?=[\s,{.:#[>+~])/gu, '$1.mail-body')
 }
 
-/** An event's innermost target, across the shadow root's boundary. */
-function innermost(event: Event): Element | null {
-  const first = event.composedPath()[0]
-  return first instanceof Element ? first : null
+/** `vh` lengths as a share of the app's window: the frame is as tall as its message, so its own height means nothing. */
+function windowHeights(css: string): string {
+  return css.replace(/(?<![\w.#-])(\d*\.?\d+)[sld]?vh\b/giu, 'calc($1 * var(--window-vh))')
+}
+
+/** A sealed message ready to draw: its styles and content, whether it is plain, and how much was blocked. */
+interface SealedPage {
+  css: string[]
+  body: HTMLElement
+  plain: boolean
+  blocked: number
+}
+
+function preparePage(html: string, allowRemote: boolean): SealedPage {
+  const page = sealDocument(html, allowRemote)
+  const plain = isPlain(page)
+  const styles = [...page.querySelectorAll('style')]
+  const css = styles.map((style) => windowHeights(scopedCss(style.textContent ?? '')))
+  styles.forEach((style) => style.remove())
+  page.querySelectorAll('[style]').forEach((element) => {
+    const style = element.getAttribute('style') ?? ''
+    if (/vh\b/iu.test(style)) element.setAttribute('style', windowHeights(style))
+  })
+  return { css, body: page.body, plain, blocked: blockedCount(page) }
+}
+
+/** Hands the frame the app's tokens, text size and light or dark scheme, so it matches the page around it. */
+function dressFrame(page: Document): void {
+  const from = getComputedStyle(document.documentElement)
+  const to = page.documentElement.style
+  for (const token of TOKENS) to.setProperty(token, from.getPropertyValue(token))
+  to.setProperty('--window-vh', `${window.innerHeight / 100}px`)
+  to.setProperty('font-size', from.fontSize, 'important')
+  // A scheme that differs from the app's would paint the frame's see-through ground solid.
+  to.setProperty('color-scheme', from.colorScheme, 'important')
+}
+
+/**
+ * Draws a sealed message into its frame and returns the box it sits in. The policy is written first and is in force
+ * before anything of the message exists there, and the nodes are made in the frame's document, never in the app's.
+ */
+function drawPage(page: Document, sealed: SealedPage, allowRemote: boolean): HTMLElement {
+  page.open()
+  page.write(`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${framePolicy(allowRemote)}"><meta http-equiv="x-dns-prefetch-control" content="off"></head><body></body></html>`)
+  page.close()
+  page.documentElement.toggleAttribute('data-plain', sealed.plain)
+  for (const css of [BASE_CSS, ...sealed.css]) {
+    const style = page.createElement('style')
+    style.textContent = css
+    page.head.append(style)
+  }
+  const box = page.createElement('div')
+  box.className = 'mail-body'
+  box.append(...[...sealed.body.childNodes].map((node) => page.importNode(node, true)))
+  page.body.append(box)
+  return box
+}
+
+/** Keeps the frame as tall as its message, so the reader scrolls and never the frame. Returns the clean-up. */
+function followHeight(frame: HTMLIFrameElement, box: HTMLElement): () => void {
+  let width = -1
+  // A message whose height follows the frame's would grow for ever: it keeps one height and scrolls inside.
+  let chasing = false
+  const measure = (): number => Math.ceil(box.getBoundingClientRect().bottom + (frame.contentWindow?.scrollY ?? 0))
+  const fit = (): void => {
+    if (frame.clientWidth !== width) {
+      width = frame.clientWidth
+      chasing = false
+    }
+    if (chasing) return
+    const height = measure()
+    frame.style.height = `${height}px`
+    chasing = measure() > height
+  }
+  frame.style.height = `${window.innerHeight}px`
+  fit()
+  if (typeof ResizeObserver === 'undefined') return () => {}
+  const observer = new ResizeObserver(fit)
+  observer.observe(box)
+  return () => observer.disconnect()
+}
+
+/** Repeats what happens in the frame on the frame itself, so the app's shortcuts, menus and tips hear it as before. */
+function passOn(frame: HTMLIFrameElement, event: KeyboardEvent | PointerEvent | WheelEvent): void {
+  const { bubbles, cancelable, composed } = event
+  let copy: Event
+  if (event.type === 'keydown') {
+    const { key, code, ctrlKey, metaKey, altKey, shiftKey, repeat } = event as KeyboardEvent
+    // Letters typed into a field the message has are its own.
+    if (!ctrlKey && !metaKey && key !== 'Escape' && (event.target as Element).closest('input, textarea, select') !== null) return
+    copy = new KeyboardEvent('keydown', { key, code, ctrlKey, metaKey, altKey, shiftKey, repeat, bubbles, cancelable, composed })
+  } else {
+    copy = new Event(event.type, { bubbles, cancelable: false, composed })
+  }
+  if (!frame.dispatchEvent(copy)) event.preventDefault()
+}
+
+/** The link an event landed on, picture maps and SVG links included. */
+function linkOf(event: Event): Element | null {
+  return (event.target as Element | null)?.closest?.('a, area') ?? null
 }
 
 /** The word under a point in the message, when it is an address, a link or a code. */
-function wordAt(root: ShadowRoot, x: number, y: number): HtmlMenu['word'] {
-  const finder = document as Document & { caretPositionFromPoint?: (x: number, y: number, options?: { shadowRoots: ShadowRoot[] }) => { offsetNode: Node; offset: number } | null }
-  const caret = finder.caretPositionFromPoint?.(x, y, { shadowRoots: [root] })
+function wordAt(page: Document, x: number, y: number): HtmlMenu['word'] {
+  const finder = page as Document & { caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null }
+  const caret = finder.caretPositionFromPoint?.(x, y)
   const node = caret?.offsetNode
   if (caret == null || node?.nodeType !== Node.TEXT_NODE) return null
   const text = node.textContent ?? ''
@@ -83,24 +189,6 @@ function wordAt(root: ShadowRoot, x: number, y: number): HtmlMenu['word'] {
   return null
 }
 
-/** The selection inside the shadow root, where the engine can tell: its text and where it sits. */
-function selectionIn(root: ShadowRoot): { text: string; box: DOMRect } | null {
-  const selection = window.getSelection()
-  const text = selection?.toString().trim() ?? ''
-  if (selection === null || text === '' || selection.rangeCount === 0) return null
-  const composed = (selection as Selection & { getComposedRanges?: (options: { shadowRoots: ShadowRoot[] }) => StaticRange[] }).getComposedRanges?.({ shadowRoots: [root] })[0]
-  const range = document.createRange()
-  if (composed !== undefined) {
-    range.setStart(composed.startContainer, composed.startOffset)
-    range.setEnd(composed.endContainer, composed.endOffset)
-  } else {
-    const own = (root as ShadowRoot & { getSelection?: () => Selection | null }).getSelection?.()
-    if (own == null || own.rangeCount === 0) return null
-    return { text, box: own.getRangeAt(0).getBoundingClientRect() }
-  }
-  return root.contains(range.startContainer) ? { text, box: range.getBoundingClientRect() } : null
-}
-
 interface MessageHtmlProps {
   html: string
   /** How many remote pictures or styles the message asks for. */
@@ -112,123 +200,123 @@ interface MessageHtmlProps {
 }
 
 /**
- * A message as its sender laid it out, sealed and drawn in its own shadow root, with remote pictures blocked until
- * allowed. Sealed: no script, frame, form or event attribute survives `sealDocument`, nothing reaches the web until the
- * person allows it, links open in the browser, and the message's styles cannot touch the app nor draw outside its box.
- * Drawn in the page rather than a frame, so right click, selection and copy work as everywhere else in the reader.
+ * A message as its sender laid it out, sealed and drawn in a frame of its own, with remote pictures blocked until
+ * allowed. Three things hold whatever the message says: the frame's content policy fetches nothing from the web until
+ * the person allows it and runs no script, its sandbox cannot move the app's window, and nothing in it can draw outside
+ * its box. `sealDocument` cleans the message first, and links open in the browser. The app hears clicks, keys and
+ * selections inside the frame, so right click, copy and shortcuts work as everywhere else in the reader.
  * Keyed by message, so each starts blocked.
  */
 export function MessageHtml({ html, remote, grain = false, onMenu }: MessageHtmlProps): ReactNode {
   const { t } = useTranslation('mail')
-  const host = useRef<HTMLDivElement | null>(null)
+  const host = useRef<HTMLIFrameElement | null>(null)
   const menu = useRef(onMenu)
   const [loadRemote, setLoadRemote] = useState(false)
   const [hover, setHover] = useState<string | null>(null)
   const [spot, setSpot] = useState<{ left: number; top: number; text: string } | null>(null)
+  const sealed = useMemo(() => preparePage(html, loadRemote), [html, loadRemote])
+  const blocked = Math.max(remote, sealed.blocked)
   useLayoutEffect(() => {
     menu.current = onMenu
   })
 
-  // Draws the sealed message into the shadow root, importing nodes from the inert parsed document.
+  // Draws the message, then listens inside the frame. The frame is a new one for each choice of remote pictures, since
+  // a policy once in force cannot be loosened.
   useLayoutEffect(() => {
-    const element = host.current
-    if (element === null) return
-    const root = element.shadowRoot ?? element.attachShadow({ mode: 'open' })
-    const page = sealDocument(html, loadRemote)
-    const base = document.createElement('style')
-    base.textContent = BASE_CSS
-    const own = [...page.querySelectorAll('style')].map((style) => {
-      const copy = document.createElement('style')
-      copy.textContent = scopedCss(style.textContent ?? '')
-      return copy
-    })
-    page.querySelectorAll('style').forEach((style) => style.remove())
-    const body = document.createElement('div')
-    body.className = 'mail-body'
-    body.append(...[...page.body.childNodes].map((node) => document.importNode(node, true)))
-    root.replaceChildren(base, ...own, body)
-    element.toggleAttribute('data-plain', isPlain(page))
-  }, [html, loadRemote])
+    const frame = host.current
+    const page = frame?.contentDocument
+    const inside = frame?.contentWindow
+    if (frame == null || page == null || inside == null) return undefined
+    const box = drawPage(page, sealed, loadRemote)
+    dressFrame(page)
+    const unfollow = followHeight(frame, box)
+    const themed = new MutationObserver(() => dressFrame(page))
+    themed.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-density'] })
 
-  const attach = useCallback((element: HTMLDivElement | null) => {
-    host.current = element
-    if (element === null) return undefined
-    const linkOf = (event: Event): Element | null => innermost(event)?.closest('a[href]') ?? null
+    const selected = (): string => inside.getSelection()?.toString().trim() ?? ''
+    const clear = (): void => setSpot(null)
     const click = (event: MouseEvent): void => {
       const link = linkOf(event)
       if (link === null) return
       event.preventDefault()
-      const href = link.getAttribute('href') ?? ''
-      if (/^(https?:|mailto:)/iu.test(href)) void openExternal(href)
+      const address = linkAddress(link)
+      if (address !== null) void openExternal(address)
     }
-    const over = (event: MouseEvent): void => setHover(linkOf(event)?.getAttribute('href') ?? null)
+    const over = (event: MouseEvent): void => {
+      const link = linkOf(event)
+      setHover(link === null ? null : linkAddress(link))
+    }
     const leave = (): void => setHover(null)
     const context = (event: MouseEvent): void => {
       const open = menu.current
-      const root = element.shadowRoot
-      if (open === undefined || root === null) return
       event.preventDefault()
-      // The reader's own menu for the rest of the message must not open as well.
-      event.stopPropagation()
-      setSpot(null)
-      const target = innermost(event)
-      const anchor = target?.closest('a[href]') ?? null
-      const picture = target?.closest('img') ?? null
-      const body = root.querySelector<HTMLElement>('.mail-body')
+      if (open === undefined) return
+      clear()
+      const target = event.target as Element
+      const link = linkOf(event)
+      const picture = target.closest('img')
+      const at = frame.getBoundingClientRect()
       open({
-        x: event.clientX,
-        y: event.clientY,
-        selected: window.getSelection()?.toString().trim() ?? '',
-        link: anchor?.getAttribute('href') ?? null,
-        linkText: anchor?.textContent?.trim() || null,
+        x: at.left + event.clientX,
+        y: at.top + event.clientY,
+        selected: selected(),
+        link: link === null ? null : linkAddress(link),
+        linkText: link?.textContent?.trim() || null,
         image: picture?.getAttribute('src') ?? picture?.getAttribute('data-blocked-src') ?? null,
-        word: wordAt(root, event.clientX, event.clientY),
-        text: body?.innerText ?? '',
+        word: wordAt(page, event.clientX, event.clientY),
+        text: box.innerText ?? '',
         selectAll: () => {
-          if (body !== null) window.getSelection()?.selectAllChildren(body)
+          // Focus moves into the frame, so the keyboard's Copy takes what is selected there.
+          inside.focus()
+          inside.getSelection()?.selectAllChildren(box)
         },
       })
     }
-    element.addEventListener('click', click)
-    element.addEventListener('mouseover', over)
-    element.addEventListener('mouseleave', leave)
-    element.addEventListener('contextmenu', context)
-    return () => {
-      element.removeEventListener('click', click)
-      element.removeEventListener('mouseover', over)
-      element.removeEventListener('mouseleave', leave)
-      element.removeEventListener('contextmenu', context)
+    // A selection in the message gets the floating Copy button; it leaves on scroll.
+    const select = (): void => {
+      const text = selected()
+      const selection = inside.getSelection()
+      if (text === '' || selection === null || selection.rangeCount === 0) return clear()
+      const range = selection.getRangeAt(0).getBoundingClientRect()
+      const at = frame.getBoundingClientRect()
+      return setSpot({ left: at.left + range.left + range.width / 2, top: Math.max(at.top + range.top - GAP, GAP), text })
     }
-  }, [])
+    const pass = (event: KeyboardEvent | PointerEvent | WheelEvent): void => passOn(frame, event)
 
-  // A selection in the message gets the floating Copy button; it leaves on scroll.
-  useEffect(() => {
-    const update = (): void => {
-      const root = host.current?.shadowRoot
-      const found = root == null ? null : selectionIn(root)
-      setSpot(found === null ? null : { left: found.box.left + found.box.width / 2, top: Math.max(found.box.top - GAP, GAP), text: found.text })
-    }
-    const clear = (): void => setSpot(null)
-    document.addEventListener('selectionchange', update)
+    // Those inside the frame need no removing: they go with the frame, and opening the page to draw again clears them.
+    page.addEventListener('click', click)
+    page.addEventListener('mouseover', over)
+    page.documentElement.addEventListener('mouseleave', leave)
+    page.addEventListener('contextmenu', context)
+    page.addEventListener('selectionchange', select)
+    page.addEventListener('scroll', clear, { capture: true, passive: true })
+    page.addEventListener('keydown', pass)
+    page.addEventListener('pointerdown', pass)
+    page.addEventListener('wheel', pass, { passive: true })
     window.addEventListener('scroll', clear, { capture: true, passive: true })
     return () => {
-      document.removeEventListener('selectionchange', update)
       window.removeEventListener('scroll', clear, { capture: true })
+      unfollow()
+      themed.disconnect()
+      setHover(null)
+      clear()
     }
-  }, [])
+  }, [sealed, loadRemote])
 
   return (
     <div className="message-html">
-      {remote > 0 && !loadRemote && (
+      {blocked > 0 && !loadRemote && (
         <p className="message-html__blocked">
           <IconShield aria-hidden="true" />
-          <span>{t('html.remoteBlocked', { count: remote })}</span>
+          <span>{t('html.remoteBlocked', { count: blocked })}</span>
           <button type="button" onClick={() => setLoadRemote(true)}>
             {t('html.loadRemote')}
           </button>
         </p>
       )}
-      <div ref={attach} className="message-html__page" role="document" aria-label={t('html.frame')} data-grain={grain || undefined} />
+      <div className="message-html__page" data-plain={sealed.plain || undefined} data-grain={grain || undefined}>
+        <iframe key={String(loadRemote)} ref={host} className="message-html__frame" title={t('html.frame')} sandbox={SANDBOX} />
+      </div>
       {spot !== null && <SelectionCopyButton spot={spot} label={t('copy.copy')} onDone={() => setSpot(null)} />}
       {hover !== null && (
         <p className="message-html__link" role="status">

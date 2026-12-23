@@ -6,6 +6,7 @@
 //! - `sync`: collecting mail from the Buun Mail Gateway
 //! - `send`: sending through a connected service such as Resend
 //! - `imap`: collecting from IMAP mailboxes
+//! - `navigation`: keeps the window on the app's own page
 //! - `later`: messages scheduled to go later, and reminders when nobody answers
 //! - `alerts`: telling you elsewhere (Slack, a text, an email) when a rule matches arriving mail
 //! - `writing`: templates, and each workspace's signature and address for new mail
@@ -33,6 +34,7 @@ mod imap;
 mod ingest;
 mod later;
 mod mailbox;
+mod navigation;
 mod oauth;
 mod paths;
 mod send;
@@ -58,7 +60,11 @@ pub use paths::AppPaths;
 #[allow(clippy::too_many_lines, reason = "the command list is one registration, a line a command")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init()).plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_notification::init());
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(navigation::init());
     // Phones update through their app stores.
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
