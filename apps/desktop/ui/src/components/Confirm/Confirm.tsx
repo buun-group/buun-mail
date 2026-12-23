@@ -8,6 +8,8 @@ import { cancelSmoothly, closeDialog } from '../../lib/motion'
 export interface Confirmation {
   title: string
   body: string
+  /** What exactly will be done, in named parts shown in full, such as the words of an email about to be sent. */
+  details?: { label: string; text: string }[]
   /** The words on the button that does it, such as "Delete forever". */
   action: string
   run: () => void
@@ -43,6 +45,18 @@ export function Confirm({ request, cancelLabel, onClose }: { request: Confirmati
         <>
           <h2 id={`${id}-title`}>{shown.title}</h2>
           <p id={`${id}-body`}>{shown.body}</p>
+          {shown.details !== undefined && (
+            // Takes focus so long words scroll with the keyboard.
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+            <dl className="confirm__details" tabIndex={0}>
+              {shown.details.map((part) => (
+                <div key={part.label}>
+                  <dt>{part.label}</dt>
+                  <dd>{part.text}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
           <div className="confirm__actions">
             <button ref={cancel} type="button" className="confirm__button" onClick={() => closeDialog(dialog.current)}>
               {cancelLabel}

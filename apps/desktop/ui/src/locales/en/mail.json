@@ -456,7 +456,16 @@
     "openedDetail": "Finish there to leave {{list}}.",
     "mailed": "Unsubscribe email sent",
     "failed": "Could not unsubscribe",
-    "tip": "Stop mail from {{list}}"
+    "tip": "Stop mail from {{list}}",
+    "confirm": {
+      "title": "Send this email to unsubscribe?",
+      "body": "This sender takes people off its list by email. The email goes from {{from}}, in the sender's words, so check who gets it and what it says.",
+      "to": "To",
+      "subject": "Subject",
+      "text": "Message",
+      "noText": "(no text)",
+      "send": "Send email"
+    }
   },
   "later": {
     "sending_one": "{{count}} to send",

@@ -34,6 +34,35 @@
   color: var(--text-secondary);
 }
 
+/* A stranger may have written these words: they show as written, and long ones scroll inside the box. */
+.confirm__details {
+  display: grid;
+  gap: var(--space-2);
+  max-height: 40vh;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-3);
+  overflow-y: auto;
+  border-radius: var(--radius-md);
+  background: var(--alpha-4);
+  box-shadow: inset 0 0 0 1px var(--border-faint);
+  font-size: var(--text-sm);
+}
+
+.confirm__details dt {
+  color: var(--text-secondary);
+}
+
+.confirm__details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.confirm__details:focus-visible {
+  outline: 2px solid var(--brand-100);
+  outline-offset: 2px;
+}
+
 .confirm__actions {
   display: flex;
   justify-content: flex-end;
