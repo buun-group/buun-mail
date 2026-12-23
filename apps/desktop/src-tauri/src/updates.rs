@@ -1,4 +1,4 @@
-//! Whether a newer Buun Mail is out, and fetching its installer. Two channels: stable, the latest published release;
+//! Whether a newer Buun Mail is out. Two channels: stable, the latest published release;
 //! and early releases, which also takes betas (`0.6.0-beta.2`). Only the public releases pages are asked, never
 //! GitHub's API, which allows just 60 unsigned requests an hour for an address many people share (a VPN's, a mobile
 //! network's). Nothing about the person or their mail is sent.
@@ -6,9 +6,7 @@
 //! A release is offered only when its installer for this system is really attached, so a draft, a tag without a
 //! release, or a build still uploading is never offered.
 
-use std::fs::File;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -39,24 +37,21 @@ pub struct UpdateDto {
     pub url: String,
     /// The installer file for this system, when there is one.
     pub asset: Option<String>,
-    /// True when installing replaces this copy and restarts it; false when it downloads the installer to run.
+    /// True when installing replaces this copy and restarts it; false when the person gets it from the release's page.
     pub in_place: bool,
 }
 
-/// An installer that was downloaded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// How an install ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DownloadedDto {
-    /// Where it was saved; empty when it installed in place.
-    pub path: String,
-    /// True when it is run by opening it (setup, disk image, package); false for an `.AppImage`, shown in its folder.
-    pub opens: bool,
-    /// True when it installed in place and the app is about to restart into the new version.
+pub struct InstallDto {
+    /// True when it installed and the app is about to restart into the new version; false when there is no signed update
+    /// for this copy, so the window shows the release's page instead.
     pub restarting: bool,
 }
 
 /// Whether this copy can replace itself: the Windows installer, the macOS app, and an `.AppImage`. A `.deb` or `.rpm`
-/// belongs to the system's package manager, so those download the new package instead.
+/// belongs to the system's package manager and cannot be checked against the app's key, so those get the release's page.
 #[must_use]
 pub fn updates_in_place() -> bool {
     cfg!(any(target_os = "windows", target_os = "macos")) || (cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some())
@@ -272,47 +267,6 @@ fn asset_name(version: &str, beta: bool) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Downloads a release's installer for this system into `folder`. Returns where it was saved, and true when opening it
-/// runs it (false for an `.AppImage`, which is shown in its folder). Blocking: call it off the window's thread.
-///
-/// # Errors
-///
-/// A sentence for the person when the version has no installer here, or the download or the file fails.
-#[cfg_attr(mobile, allow(dead_code, reason = "phones update through their app stores"))]
-pub fn download(version: &str, folder: &Path) -> Result<(PathBuf, bool), String> {
-    let parsed = Version::parse(version).ok_or_else(|| format!("`{version}` is not a version."))?;
-    let asset = asset_name(version, parsed.is_beta()).ok_or_else(|| "Buun Mail has no installer for this system.".to_owned())?;
-    let mut response = agent(true)
-        .get(&download_url(&format!("v{version}"), &asset))
-        .header("User-Agent", &user_agent())
-        .call()
-        .map_err(|error| format!("The download could not start: {error}"))?;
-    let status = response.status().as_u16();
-    if status != 200 {
-        return Err(format!("GitHub answered HTTP {status} for {asset}."));
-    }
-    std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
-    let path = folder.join(&asset);
-    let partial = folder.join(format!("{asset}.part"));
-    let written = (|| -> io::Result<()> {
-        let mut file = File::create(&partial)?;
-        io::copy(&mut response.body_mut().with_config().limit(1_000_000_000).reader(), &mut file)?;
-        file.sync_all()?;
-        std::fs::rename(&partial, &path)
-    })();
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&partial);
-        return Err(format!("The download did not finish: {error}"));
-    }
-    let appimage = Path::new(&asset).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"));
-    #[cfg(unix)]
-    if appimage {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|error| format!("{}: {error}", path.display()))?;
-    }
-    Ok((path, !appimage))
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use buun_mail_message::{attachments, authentication, body_text, html_view, recipients};
+use buun_mail_message::{attachments, body_text, html_view, recipients};
 use buun_mail_routing::{UNSORTED_NAME, UNSORTED_WORKSPACE};
 use buun_mail_store::{Placement, UnreadCount, View};
 
@@ -159,12 +159,13 @@ fn unread_in(counts: &[UnreadCount], workspace: &str, folder: Option<&str>) -> u
 /// An open message from its summary and its original bytes: text, recipients, HTML and attachments.
 fn detail(message: MessageDto, raw: &[u8]) -> MessageDetailDto {
     MessageDetailDto {
+        // Only what our own receiver found when the message arrived, and only when that settles it.
+        authentication: message.checks.clone().filter(|checks| checks.verdict != "unclear"),
         message,
         body: body_text(raw),
         recipients: recipients(raw).into(),
         html: html_view(raw).map(|view| HtmlDto { html: view.html, remote: view.remote }),
         attachments: attachments(raw).into_iter().map(Into::into).collect(),
-        authentication: authentication(raw).map(Into::into),
         unsubscribe: buun_mail_message::unsubscribe(raw).map(Into::into),
     }
 }

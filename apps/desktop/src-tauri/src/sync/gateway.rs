@@ -35,6 +35,14 @@ pub enum GatewayError {
     /// The gateway answered with something this client does not understand.
     #[error("the gateway answered unexpectedly: {0}")]
     Protocol(String),
+    /// Some messages could not be fetched or stored. The gateway keeps them, and the next check tries again.
+    #[error("{count} waiting messages could not be saved here, and stay at the gateway: {reason}")]
+    NotTaken {
+        /// How many.
+        count: usize,
+        /// Why the last of them failed.
+        reason: String,
+    },
     /// The gateway predates `/v1/messages/collect`; the caller falls back to list, fetch and acknowledge.
     #[error("the gateway is older than the collect call")]
     NoCollect,
@@ -101,7 +109,7 @@ pub struct OwnedDomain {
 pub struct AvailableZone {
     /// The domain.
     pub domain: String,
-    /// What its catch-all does today, such as `forward someone@gmail.com`.
+    /// What its catch-all does today, such as `forward someone@example.com`.
     pub catch_all_now: String,
 }
 

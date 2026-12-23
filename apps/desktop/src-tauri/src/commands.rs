@@ -20,8 +20,9 @@ use crate::events;
 use crate::imap::{ImapAccountDto, ImapSecurity, ImapService};
 use crate::later::{LaterService, ReminderDto, ScheduledDto};
 use crate::mailbox::{Actor, AttachmentDataDto, ExportFormat, Mailbox, WorkspaceEdit};
-use crate::send::{DraftDto, Security, SendFailure, SendService, SendableDto, SenderDto, SmtpServer};
+use crate::send::{DraftDto, Security, SendFailure, SendService, SendableDto, SenderDto, SentDto, SmtpServer};
 use crate::sync::{AvailableZone, CheckReportDto, DomainRoute, GatewayStatusDto, OwnedDomain, SyncService};
+use crate::updates::InstallDto;
 use crate::vault::reveal::{RevealLock, RevealStatusDto};
 use crate::writing::{Profile, Template, Writing, WritingStore};
 
@@ -169,55 +170,32 @@ pub async fn check_for_update(early: bool) -> Result<crate::updates::UpdateDto, 
 #[cfg(mobile)]
 #[tauri::command]
 #[allow(clippy::unused_async, reason = "the command has the desktop one's shape, which awaits")]
-pub async fn install_update(_version: String) -> Result<crate::updates::DownloadedDto, String> {
+pub async fn install_update(_version: String) -> Result<InstallDto, String> {
     Err("Updates for this phone come from its app store.".to_owned())
 }
 
-/// Downloads a release's installer for this system into Downloads and opens it (an `.AppImage` is shown in its folder).
+/// Installs a release over this copy and restarts into it, when its signature matches the key built into the app.
+/// Nothing unsigned is ever fetched or opened: a release that cannot be installed that way answers `restarting: false`,
+/// and the window shows its page instead.
 #[cfg(desktop)]
 #[tauri::command]
-pub async fn install_update(app: AppHandle, version: String) -> Result<crate::updates::DownloadedDto, String> {
-    use tauri::Manager as _;
-    use tauri_plugin_opener::OpenerExt as _;
-    // In place where the app can replace itself: download, check the signature against the key built into the app,
-    // install, restart. A release without an updater manifest (older ones) falls back to downloading the installer.
-    if crate::updates::updates_in_place() {
-        match install_in_place(&app, &version).await {
-            Ok(()) => {
-                app.restart();
-            }
-            Err(InPlace::Unavailable) => {}
-            Err(InPlace::Failed(message)) => return Err(message),
-        }
+pub async fn install_update(app: AppHandle, version: String) -> Result<InstallDto, String> {
+    if !crate::updates::updates_in_place() || !install_in_place(&app, &version).await? {
+        return Ok(InstallDto { restarting: false });
     }
-    let folder = app.path().download_dir().map_err(|error| format!("No Downloads folder: {error}"))?;
-    let (path, opens) =
-        tauri::async_runtime::spawn_blocking(move || crate::updates::download(&version, &folder)).await.map_err(|error| error.to_string())??;
-    let shown = path.display().to_string();
-    if opens {
-        app.opener().open_path(&shown, None::<&str>).map_err(|error| format!("Saved to {shown}, but it could not be opened: {error}"))?;
-    } else {
-        app.opener().reveal_item_in_dir(&path).map_err(|error| format!("Saved to {shown}, but its folder could not be shown: {error}"))?;
-    }
-    Ok(crate::updates::DownloadedDto { path: shown, opens, restarting: false })
+    app.restart();
 }
 
-/// Why updating in place did not happen: the release has nothing to update from (fall back), or it went wrong.
+/// Downloads and installs `version` over this copy through the updater, which verifies its signature first. Returns
+/// false when the release has no signed update for this system.
 #[cfg(desktop)]
-enum InPlace {
-    Unavailable,
-    Failed(String),
-}
-
-/// Downloads and installs `version` over this copy through the updater, which verifies its signature first.
-#[cfg(desktop)]
-async fn install_in_place(app: &AppHandle, version: &str) -> Result<(), InPlace> {
+async fn install_in_place(app: &AppHandle, version: &str) -> Result<bool, String> {
     use tauri_plugin_updater::UpdaterExt as _;
-    let manifest = crate::updates::manifest_url(version).parse().map_err(|_| InPlace::Unavailable)?;
-    let updater = app.updater_builder().endpoints(vec![manifest]).and_then(tauri_plugin_updater::UpdaterBuilder::build).map_err(|_| InPlace::Unavailable)?;
-    // No manifest, or none for this system: the plain download still works.
-    let Ok(Some(update)) = updater.check().await else { return Err(InPlace::Unavailable) };
-    update.download_and_install(|_, _| {}, || {}).await.map_err(|error| InPlace::Failed(format!("Buun Mail {version} could not be installed: {error}")))
+    let Ok(manifest) = crate::updates::manifest_url(version).parse() else { return Ok(false) };
+    let Ok(updater) = app.updater_builder().endpoints(vec![manifest]).and_then(tauri_plugin_updater::UpdaterBuilder::build) else { return Ok(false) };
+    let Ok(Some(update)) = updater.check().await else { return Ok(false) };
+    update.download_and_install(|_, _| {}, || {}).await.map_err(|error| format!("Buun Mail {version} could not be installed: {error}"))?;
+    Ok(true)
 }
 
 /// The routing file's workspaces, for the editor in Settings.
@@ -366,10 +344,9 @@ pub fn sendable_domains(send: State<'_, SendService>) -> Result<Vec<SendableDto>
 
 /// Sends a draft away from the window's thread, keeps a copy in Sent, and announces the change.
 #[tauri::command]
-pub async fn send_message(app: AppHandle, send: State<'_, SendService>, draft: DraftDto) -> Result<MessageDto, SendFailure> {
+pub async fn send_message(app: AppHandle, send: State<'_, SendService>, draft: DraftDto) -> Result<SentDto, SendFailure> {
     let service = send.inner().clone();
-    let delivered =
-        tauri::async_runtime::spawn_blocking(move || service.send(&draft)).await.map_err(|error| SendFailure { retry: true, message: error.to_string() })??;
+    let delivered = tauri::async_runtime::spawn_blocking(move || service.send(&draft)).await.map_err(|error| SendFailure::unknown(error.to_string()))??;
     events::mail_changed(&app);
     Ok(delivered)
 }
@@ -806,13 +783,7 @@ pub async fn unsubscribe_one_click(mailbox: State<'_, Arc<Mailbox>>, id: String)
         .filter(|found| found.one_click)
         .and_then(|found| found.web)
         .ok_or_else(|| "This list does not offer one-click unsubscribing.".to_owned())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).http_status_as_error(false).build().new_agent();
-        let response = agent.post(&found).send_form([("List-Unsubscribe", "One-Click")]).map_err(|error| format!("The list could not be reached: {error}"))?;
-        if response.status().is_success() { Ok(()) } else { Err(format!("The list answered HTTP {}", response.status().as_u16())) }
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || crate::one_click::unsubscribe(&found)).await.map_err(|error| error.to_string())?
 }
 
 /// Schedules a message to go at `send_at` (Unix seconds), with a reminder after it when `remind_days` is given.

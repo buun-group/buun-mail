@@ -88,3 +88,31 @@ fn a_live_mailbox_comes_back_whole() {
     assert_eq!(reopened.get(&id).map(|message| message.subject).ok().as_deref(), Some("Kept safe"));
     assert_eq!(reopened.raw(&id).ok().as_deref(), Some(&raw[..]));
 }
+
+/// What a restore unpacks holds the key to every saved password: nobody else on the computer may read it, even while it
+/// waits for the next start.
+#[cfg(unix)]
+#[test]
+fn a_waiting_restore_is_private_from_the_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn walk(path: &Path, open: &mut Vec<String>) {
+        let mode = fs::metadata(path).map_or(0o777, |found| found.permissions().mode() & 0o777);
+        let expected = if path.is_dir() { 0o700 } else { 0o600 };
+        if mode != expected {
+            open.push(format!("{} {mode:o}", path.display()));
+        }
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            walk(&entry.path(), open);
+        }
+    }
+    let folder = tempfile::tempdir().unwrap_or_else(|error| unreachable!("{error}"));
+    let paths = tree(folder.path());
+    let file = folder.path().join("mail.buunmail");
+    let _ = create(&paths, &file, "correct horse");
+    assert_eq!(fs::metadata(&file).map(|found| found.permissions().mode() & 0o777).ok(), Some(0o600));
+    assert!(stage_restore(&paths, &file, "correct horse").is_ok());
+    let mut open = Vec::new();
+    walk(&folder.path().join("data/restore-pending"), &mut open);
+    assert_eq!(open, Vec::<String>::new());
+}

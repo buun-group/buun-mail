@@ -80,7 +80,7 @@ pub struct MessageDto {
     pub tags: Vec<String>,
     /// The raw message's size in bytes, once known.
     pub size: Option<i64>,
-    /// The receiving server's sender checks, when the message carries them.
+    /// Our own mail server's sender checks, when it made them.
     pub checks: Option<AuthenticationDto>,
 }
 
@@ -214,7 +214,7 @@ pub struct MessageDetailDto {
     pub html: Option<HtmlDto>,
     /// Its attachments, in order.
     pub attachments: Vec<AttachmentDto>,
-    /// What the receiving server found when it checked the sender, when the message says.
+    /// What our own mail server found when it checked the sender, when it found an answer. Never read from the message.
     pub authentication: Option<AuthenticationDto>,
     /// How to leave the list it came from, when it says.
     pub unsubscribe: Option<UnsubscribeDto>,

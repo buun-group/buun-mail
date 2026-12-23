@@ -58,6 +58,8 @@ struct Fake {
     feed_calls: usize,
     /// The next feed read answers 410, as a cursor older than seven days does.
     expire_cursor: bool,
+    /// The access token stops working once the inboxes are listed, so a check refreshes it part way.
+    new_token_after_the_list: bool,
 }
 
 impl Fake {
@@ -265,6 +267,15 @@ fn identity_route(fake: &mut Fake, method: &str, path: &[&str], body: &str) -> O
     Some(response)
 }
 
+/// The account's live inboxes.
+fn inbox_list(fake: &mut Fake) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    if std::mem::take(&mut fake.new_token_after_the_list) {
+        fake.accepted = "not given out yet".to_owned();
+    }
+    let rows = fake.inboxes.iter().map(|(id, (address, expires))| json!({ "id": id, "address": address, "customName": null, "expiresAt": expires }));
+    json_response(200, &Value::Array(rows.collect()))
+}
+
 /// Starts the fake server; returns its address and its state.
 fn fake_server() -> (String, Arc<Mutex<Fake>>) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap_or_else(|error| unreachable!("listen: {error}"));
@@ -318,15 +329,7 @@ fn fake_server() -> (String, Arc<Mutex<Fake>>) {
                     ("GET", ["v1", "me"]) => json_response(200, &free_plan()),
                     ("POST", ["v1", "inboxes"]) if fake.hourly_full => json_response(429, &hourly_refusal()),
                     ("POST", ["v1", "inboxes", "inb_a", "extend"]) if fake.hourly_full => json_response(403, &extension_refusal()),
-                    ("GET", ["v1", "inboxes"]) => json_response(
-                        200,
-                        &Value::Array(
-                            fake.inboxes
-                                .iter()
-                                .map(|(id, (address, expires))| json!({ "id": id, "address": address, "customName": null, "expiresAt": expires }))
-                                .collect(),
-                        ),
-                    ),
+                    ("GET", ["v1", "inboxes"]) => inbox_list(&mut fake),
                     ("GET", ["v1", "domains"]) => json_response(200, &domains()),
                     ("GET", ["v1", "messages"]) if fake.feed => feed_page(&mut fake, &url),
                     ("POST", ["v1", "inboxes", id, "extend"]) => {
@@ -689,6 +692,33 @@ fn with_feed() -> (Setup, DissolveService) {
 /// The id stored here for a message of `inb_a`.
 fn stored_id(setup: &Setup, message: &str) -> String {
     settings::load(&setup.config).inboxes.get("inb_a").and_then(|known| known.messages.get(message).cloned()).unwrap_or_default()
+}
+
+#[test]
+fn asks_again_for_a_message_the_disk_refused() {
+    let (setup, service) = with_feed();
+    let folder = setup.config.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let (raw, aside) = (folder.join("store").join("raw"), folder.join("aside"));
+    std::fs::rename(&raw, &aside).and_then(|()| std::fs::write(&raw, b"")).unwrap_or_else(|error| unreachable!("block: {error}"));
+    if let Ok(mut fake) = setup.fake.lock() {
+        fake.deliver("inb_a", "msg_3", "signup@dissolve.test");
+    }
+    assert!(service.check().is_err_and(|words| words.contains("could not be saved here")));
+    assert_eq!(settings::load(&setup.config).cursor.as_deref(), Some("c0"), "the feed's place stays before it");
+    std::fs::remove_file(&raw).and_then(|()| std::fs::rename(&aside, &raw)).unwrap_or_else(|error| unreachable!("free: {error}"));
+    assert_eq!(service.check(), Ok(1));
+    assert_eq!(settings::load(&setup.config).cursor.as_deref(), Some("c1"));
+}
+
+#[test]
+fn a_token_refreshed_in_the_middle_of_a_check_is_kept() {
+    let (setup, service) = with_feed();
+    if let Ok(mut fake) = setup.fake.lock() {
+        fake.deliver("inb_a", "msg_3", "signup@dissolve.test");
+        fake.new_token_after_the_list = true;
+    }
+    assert_eq!(service.check(), Ok(1));
+    assert_eq!(settings::load(&setup.config).account.map(|account| account.refresh_token), Some("rt-2".to_owned()), "the first one is spent");
 }
 
 #[test]

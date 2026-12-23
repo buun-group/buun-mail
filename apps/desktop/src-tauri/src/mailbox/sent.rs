@@ -1,7 +1,7 @@
 //! What sending and reading across folders need from the mailbox: the ids a reply threads under, the copy kept in
 //! Sent, recipients to suggest, conversations, search of all mail, and catching up older mail on both.
 
-use buun_mail_message::{ThreadIds, parse, thread_ids};
+use buun_mail_message::{ThreadIds, parse_delivered, thread_ids};
 use buun_mail_routing::{Address, Envelope};
 use buun_mail_store::{Inserted, Placement};
 
@@ -41,14 +41,15 @@ impl Mailbox {
         Ok(thread_ids(&self.store.lock()?.raw(id)?))
     }
 
-    /// Keeps a copy of a sent message in Sent, in the workspace the sender address is routed to, already read.
+    /// Keeps a copy of a message sent to `to` (its first recipient, a hidden one included) in Sent, in the workspace
+    /// the sender address is routed to, already read.
     ///
     /// # Errors
     ///
     /// [`AppError`] when the copy cannot be read back or stored.
-    pub fn keep_sent(&self, raw: &[u8], from: &str) -> Result<MessageDto, AppError> {
+    pub fn keep_sent(&self, raw: &[u8], from: &str, to: &str) -> Result<MessageDto, AppError> {
         let now = unix_now();
-        let parsed = parse(raw, now).map_err(|error| AppError::Unreadable(error.to_string()))?;
+        let parsed = parse_delivered(raw, now, Some(to)).map_err(|error| AppError::Unreadable(error.to_string()))?;
         let address = Address::parse(from).map_err(|_| AppError::Unreadable(format!("{from} is not an address")))?;
         let workspace = self.router.read()?.route(&Envelope { from: address.clone(), to: address }).workspace.as_str().to_owned();
         let to = parsed.recipient.clone();
@@ -76,8 +77,9 @@ impl Mailbox {
         };
         let store = self.store.lock()?;
         if store.insert(&record, raw)? == Inserted::New {
-            file_for_reading(&store, &record, raw)?;
-            log(&store, &Actor::You, "send", format!("\"{}\" to {}", record.subject, record.to))?;
+            // The copy is kept: search and the log catching up later is no reason to call it lost.
+            let _ = file_for_reading(&store, &record, raw);
+            let _ = log(&store, &Actor::You, "send", format!("\"{}\" to {}", record.subject, record.to));
         }
         Ok(store.get(&record.id)?.into())
     }
@@ -213,12 +215,12 @@ impl Mailbox {
             let raw = store.raw(id).unwrap_or_default();
             file_for_reading(&store, &record, &raw)?;
         }
-        // Sizes and sender checks, for mail stored before they were kept.
+        // Sizes, for mail stored before they were kept.
         let bare = store.without_facts(batch)?;
         for id in &bare {
             let raw = store.raw(id).unwrap_or_default();
-            let checks = buun_mail_message::authentication(&raw).map(|found| found.summary());
-            store.set_facts(id, i64::try_from(raw.len()).unwrap_or(i64::MAX), checks.as_deref())?;
+            // No sender checks: nothing here says which server took the message in, so nothing it carries is believed.
+            store.set_facts(id, i64::try_from(raw.len()).unwrap_or(i64::MAX), None)?;
         }
         Ok(ids.len() + bare.len())
     }

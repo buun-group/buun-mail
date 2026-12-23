@@ -14,15 +14,25 @@ pub const RESEND_API: &str = "https://api.resend.com";
 /// How long one call may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Why a call to Resend failed: worth retrying, or refused for good, in words for the person.
+/// How long connecting may take. Shorter than the whole call, so a network that swallows it is known never to have
+/// carried the message.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long handing over one message may take: large attachments on a slow line, and an answer worth waiting for.
+const SEND_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// Why a call to a sending service failed: worth retrying, refused for good, or not known, in words for the person.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ResendError {
-    /// Resend could not be reached, was busy or failed; trying again later may work.
+    /// The message certainly did not go: the service could not be reached, or said it was busy. Trying again may work.
     #[error("{0}")]
     Retry(String),
     /// Resend refused, in its own words; trying again will not help until something changes.
     #[error("{0}")]
     Refused(String),
+    /// The message was handed over and no clear answer came back, so it may have gone. Never tried again by itself.
+    #[error("{0}")]
+    Unknown(String),
 }
 
 /// One domain as Resend lists it.
@@ -93,7 +103,13 @@ impl ResendClient {
     /// A client for `key` at `base` (Resend's API, or a fake one in tests).
     #[must_use]
     pub fn new(base: &str, key: &str) -> Self {
-        let agent = Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().new_agent();
+        let agent = Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
         Self { base: base.trim_end_matches('/').to_owned(), key: key.trim().to_owned(), agent }
     }
 
@@ -121,26 +137,59 @@ impl ResendClient {
     ///
     /// # Errors
     ///
-    /// [`ResendError`] when Resend refuses it or cannot be reached.
+    /// [`ResendError`]: a retry only when the message certainly was not taken; [`ResendError::Unknown`] when it was on
+    /// its way and the answer was lost.
     pub fn send(&self, email: &ResendEmail, idempotency: &str) -> Result<String, ResendError> {
         let result = self
             .agent
             .post(format!("{}/emails", self.base))
+            .config()
+            .timeout_global(Some(SEND_TIMEOUT))
+            .build()
             .header("Authorization", &self.bearer())
             .header("User-Agent", "buun-mail")
             .header("Idempotency-Key", idempotency)
             .send_json(email);
-        let mut response = result.map_err(|error| ResendError::Retry(format!("Resend could not be reached: {error}")))?;
+        let mut response = result.map_err(|error| {
+            if never_left(&error) {
+                ResendError::Retry(format!("Resend could not be reached: {error}"))
+            } else {
+                ResendError::Unknown(format!("Resend did not answer after the message was sent to it: {error}"))
+            }
+        })?;
         let status = response.status().as_u16();
         let body: Value = response.body_mut().read_json().unwrap_or(Value::Null);
         if (200..300).contains(&status) {
             return Ok(body.get("id").and_then(Value::as_str).unwrap_or_default().to_owned());
         }
-        Err(refusal(status, &body))
+        Err(match status {
+            // Resend failed part way, or is still working on this message: it may have gone.
+            409 | 500..=502 | 504.. => ResendError::Unknown(format!("Resend answered HTTP {status} and may have taken the message.")),
+            _ => refusal(status, &body),
+        })
     }
 
     fn bearer(&self) -> String {
         format!("Bearer {}", self.key)
+    }
+}
+
+/// True when a call failed before anything was sent: no address, no connection, no secure channel.
+fn never_left(error: &ureq::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Tls(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::BadUri(_)
+        | ureq::Error::Http(_) => true,
+        ureq::Error::Timeout(when) => matches!(when, ureq::Timeout::Resolve | ureq::Timeout::Connect),
+        ureq::Error::Io(cause) => matches!(
+            cause.kind(),
+            ErrorKind::ConnectionRefused | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown | ErrorKind::AddrNotAvailable
+        ),
+        _ => false,
     }
 }
 
@@ -241,5 +290,38 @@ mod tests {
         assert!(matches!(ResendClient::new(&url, "re").send(&email, "k"), Err(ResendError::Refused(reason)) if reason.contains("not verified")));
         let (url, _) = fake((200, "{}"), (503, r#"{"message":"down"}"#));
         assert!(matches!(ResendClient::new(&url, "re").send(&email, "k"), Err(ResendError::Retry(_))));
+        for status in [409, 500, 502, 504] {
+            let (url, _) = fake((200, "{}"), (status, "{}"));
+            assert!(matches!(ResendClient::new(&url, "re").send(&email, "k"), Err(ResendError::Unknown(_))), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_is_unknown_and_no_connection_is_a_retry() {
+        let email = ResendEmail {
+            from: "hi@flung.dev".to_owned(),
+            to: vec!["a@b.com".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hi".to_owned(),
+            text: "Hello".to_owned(),
+            headers: std::collections::BTreeMap::new(),
+            attachments: Vec::new(),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|error| unreachable!("listen: {error}"));
+        let port = listener.local_addr().map_or(0, |address| address.port());
+        thread::spawn(move || {
+            // Takes the whole request, then drops the connection without a word.
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let mut taken = [0_u8; 4096];
+                while std::io::Read::read(&mut stream, &mut taken).is_ok_and(|read| read > 0) {}
+            }
+        });
+        let lost = ResendClient::new(&format!("http://127.0.0.1:{port}"), "re").send(&email, "k");
+        assert!(matches!(lost, Err(ResendError::Unknown(_))), "{lost:?}");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").and_then(|listener| listener.local_addr()).map_or(0, |address| address.port());
+        let offline = ResendClient::new(&format!("http://127.0.0.1:{closed}"), "re").send(&email, "k");
+        assert!(matches!(offline, Err(ResendError::Retry(_))), "{offline:?}");
     }
 }

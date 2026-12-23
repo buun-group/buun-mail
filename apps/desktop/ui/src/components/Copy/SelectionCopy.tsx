@@ -13,7 +13,7 @@ const GAP = 8
 
 /**
  * A small Copy button over text selected inside `within`, so copying a few words is one click. It leaves when the
- * selection does, or on scroll.
+ * selection does, or on scroll. An HTML message is a frame with a selection of its own, which its viewer offers.
  */
 export function SelectionCopy({ within }: { within: RefObject<HTMLElement | null> }): ReactNode {
   const { t } = useTranslation('mail')
@@ -24,9 +24,7 @@ export function SelectionCopy({ within }: { within: RefObject<HTMLElement | null
       const selection = window.getSelection()
       const text = selection?.toString().trim() ?? ''
       const area = within.current
-      // A selection inside an HTML message's shadow root is that viewer's to offer.
-      const inShadow = selection?.anchorNode instanceof Element && selection.anchorNode.shadowRoot !== null
-      if (selection === null || text === '' || selection.rangeCount === 0 || area === null || !area.contains(selection.anchorNode) || inShadow) {
+      if (selection === null || text === '' || selection.rangeCount === 0 || area === null || !area.contains(selection.anchorNode)) {
         setSpot(null)
         return
       }

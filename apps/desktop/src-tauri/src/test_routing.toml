@@ -42,5 +42,5 @@ match = ["*@gunspec.io"]
 id = "personal"
 name = "Personal"
 icon = "house"
-match = ["*@personal.example", "accounts@buungroup.com"]
+match = ["*@personal.example", "accounts@acme.example"]
 folders = [{ name = "Receipts", from = "*@stripe.com", icon = "receipt" }]

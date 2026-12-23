@@ -62,7 +62,7 @@ impl AppPaths {
 /// Writes a file, creating its folder.
 fn write(path: &Path, contents: &str) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| file_error(parent, source))?;
+        private_folder(parent).map_err(|source| file_error(parent, source))?;
     }
     fs::write(path, contents).map_err(|source| file_error(path, source))
 }
@@ -94,7 +94,7 @@ pub fn write_private(path: &Path, contents: &str) -> Result<(), AppError> {
 pub fn write_private_bytes(path: &Path, contents: &[u8]) -> Result<(), AppError> {
     use std::io::Write as _;
     if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|source| file_error(folder, source))?;
+        private_folder(folder).map_err(|source| file_error(folder, source))?;
     }
     let partial = path.with_extension("partial");
     let mut file = private_file(&partial).map_err(|source| file_error(&partial, source))?;
@@ -102,13 +102,34 @@ pub fn write_private_bytes(path: &Path, contents: &[u8]) -> Result<(), AppError>
     std::fs::rename(&partial, path).map_err(|source| file_error(path, source))
 }
 
-#[cfg(unix)]
-fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+/// A new file only this user can read, from the moment it exists. One already there, such as what a crash left, is
+/// replaced: it may be readable by others, or a link to somewhere else.
+///
+/// # Errors
+///
+/// When the old file cannot be removed or the new one created.
+pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
-#[cfg(not(unix))]
-fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
+/// Creates a folder only this user can open, and those above it that are missing the same way. One already there keeps
+/// its mode. On Windows the user's own data folder is private already.
+///
+/// # Errors
+///
+/// When it cannot be created.
+pub fn private_folder(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
 }

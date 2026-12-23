@@ -34,6 +34,13 @@ describe('POST /v1/relay/messages', () => {
     expect(gateway.notified).toHaveLength(1)
   })
 
+  it('takes a bounce, which has no sender', async () => {
+    const { gateway, owner, key } = await withRelay()
+    for (const sender of ['', '<>']) expect((await gateway.request('/v1/relay/messages', relayed(key, sender, 'hello@other.example'))).status).toBe(202)
+    const listed = (await (await gateway.request('/v1/messages', auth(owner.token))).json()) as { messages: { envelopeFrom: string }[] }
+    expect(listed.messages.map((message) => message.envelopeFrom)).toEqual(['', ''])
+  })
+
   it('records a relayed domain without touching Cloudflare', async () => {
     const { gateway, owner } = await withRelay()
     const listed = await gateway.request('/v1/domains', auth(owner.token))
@@ -48,6 +55,8 @@ describe('POST /v1/relay/messages', () => {
     expect(token.status).toBe(401)
     const envelope = await gateway.request('/v1/relay/messages', relayed(key, 'not an address', 'x@other.example'))
     expect([envelope.status, ((await envelope.json()) as { message: string }).message]).toEqual([400, REFUSALS.relayEnvelope])
+    const nobody = await gateway.request('/v1/relay/messages', relayed(key, '', ''))
+    expect(nobody.status).toBe(400)
     const foreign = await gateway.request('/v1/relay/messages', relayed(key, 'a@b.example', 'x@someone-else.example'))
     expect([foreign.status, ((await foreign.json()) as { message: string }).message]).toEqual([403, REFUSALS.relayDomain])
     expect(gateway.mail.objects.size).toBe(0)

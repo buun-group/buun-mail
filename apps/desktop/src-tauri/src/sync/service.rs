@@ -342,17 +342,10 @@ fn check_all(shared: &Shared) -> usize {
         if let Ok(mut progress) = shared.progress.lock() {
             let entry = progress.entry(gateway.id.clone()).or_default();
             entry.last_checked = Some(buun_mail_message::rfc3339(unix_now()));
-            match &outcome {
-                Ok(found) => {
-                    entry.problem = None;
-                    entry.received += u32::try_from(found.len()).unwrap_or(u32::MAX);
-                }
-                Err(error) => entry.problem = Some(error.to_string()),
-            }
+            entry.problem = outcome.problem.as_ref().map(ToString::to_string);
+            entry.received += u32::try_from(outcome.arrived.len()).unwrap_or(u32::MAX);
         }
-        if let Ok(found) = outcome {
-            arrived.extend(found);
-        }
+        arrived.extend(outcome.arrived);
     }
     if let Some(app) = &shared.app {
         events::mail_arrived(app, &arrived);

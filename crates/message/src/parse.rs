@@ -5,6 +5,13 @@ use mail_parser::{MessageParser, preview_text};
 use crate::error::MessageError;
 use crate::id::content_id;
 use crate::recipient::recipient;
+use crate::words::plain_words;
+
+/// What stands in for the sender of a message that names none.
+const UNKNOWN_SENDER: &str = "Unknown sender";
+
+/// The subject of a message kept as it came because it could not be read, when it has none to show.
+const UNREADABLE_SUBJECT: &str = "(this message could not be read)";
 
 /// How many characters of body the list shows under the subject.
 const PREVIEW_CHARS: usize = 180;
@@ -37,12 +44,21 @@ pub struct Parsed {
 ///
 /// [`MessageError`] when the bytes are not a message, or name no sender or recipient.
 pub fn parse(raw: &[u8], fallback_time: i64) -> Result<Parsed, MessageError> {
+    parse_delivered(raw, fallback_time, None)
+}
+
+/// As [`parse`], for a message whose recipient the caller knows: `delivered_to` is its recipient, whatever the headers
+/// say. Mail sent only to Bcc addresses names no recipient at all, and is ordinary mail.
+///
+/// # Errors
+///
+/// [`MessageError`] when the bytes are not a message, name no sender, or name no recipient and none was given.
+pub fn parse_delivered(raw: &[u8], fallback_time: i64, delivered_to: Option<&str>) -> Result<Parsed, MessageError> {
     let message = MessageParser::default().parse(raw).ok_or(MessageError::NotAMessage)?;
     let sender = message.from().and_then(|from| from.first());
     let from = sender.and_then(|mailbox| mailbox.address()).map(str::to_lowercase).ok_or(MessageError::NoSender)?;
-    let from_name = sender.and_then(|mailbox| mailbox.name()).map_or_else(|| from.clone(), str::to_owned);
-    let recipient = recipient(&message).ok_or(MessageError::NoRecipient)?;
-    let preview = message.body_preview(PREVIEW_CHARS * 2).map(|text| preview_text(&one_line(&text), PREVIEW_CHARS).into_owned()).unwrap_or_default();
+    let from_name = sender.and_then(|mailbox| mailbox.name()).map(plain_words).filter(|name| !name.is_empty()).unwrap_or_else(|| from.clone());
+    let recipient = delivered_to.map(str::to_lowercase).or_else(|| recipient(&message)).ok_or(MessageError::NoRecipient)?;
 
     Ok(Parsed {
         id: content_id(raw),
@@ -50,10 +66,36 @@ pub fn parse(raw: &[u8], fallback_time: i64) -> Result<Parsed, MessageError> {
         from_name,
         from,
         recipient,
-        subject: message.subject().unwrap_or_default().trim().to_owned(),
-        preview,
+        subject: plain_words(message.subject().unwrap_or_default()),
+        preview: preview(&message),
         sent_at: message.date().map_or(fallback_time, |date| date.to_timestamp()),
     })
+}
+
+/// A summary for a message [`parse_delivered`] refuses, so it is kept and shown rather than dropped: whatever it does
+/// say, with plain stand-ins for the rest. The sender's address is empty when it names none.
+#[must_use]
+pub fn unreadable(raw: &[u8], received_at: i64, delivered_to: &str) -> Parsed {
+    let message = MessageParser::default().parse(raw);
+    let sender = message.as_ref().and_then(mail_parser::Message::from).and_then(|from| from.first());
+    let from = sender.and_then(|mailbox| mailbox.address()).map(str::to_lowercase).unwrap_or_default();
+    let named = sender.and_then(|mailbox| mailbox.name()).map(plain_words).filter(|name| !name.is_empty());
+    let subject = message.as_ref().and_then(|message| message.subject()).map(plain_words).filter(|subject| !subject.is_empty());
+    Parsed {
+        id: content_id(raw),
+        message_id: message.as_ref().and_then(|message| message.message_id()).map(str::to_owned),
+        from_name: named.unwrap_or_else(|| if from.is_empty() { UNKNOWN_SENDER.to_owned() } else { from.clone() }),
+        from,
+        recipient: delivered_to.to_lowercase(),
+        subject: subject.unwrap_or_else(|| UNREADABLE_SUBJECT.to_owned()),
+        preview: message.as_ref().map(preview).unwrap_or_default(),
+        sent_at: received_at,
+    }
+}
+
+/// The first words of the body, on one line.
+fn preview(message: &mail_parser::Message<'_>) -> String {
+    message.body_preview(PREVIEW_CHARS * 2).map(|text| preview_text(&one_line(&text), PREVIEW_CHARS).into_owned()).unwrap_or_default()
 }
 
 /// The message's readable text: the plain part, or the HTML part turned into text. Empty when it has neither.
@@ -92,7 +134,7 @@ pub fn recipients(raw: &[u8]) -> Recipients {
                 list.mailboxes()
                     .filter_map(|person| {
                         let address = person.address()?.trim().to_lowercase();
-                        let name = person.name().map(one_line).filter(|name| !name.is_empty() && name.to_lowercase() != address);
+                        let name = person.name().map(|name| one_line(&plain_words(name))).filter(|name| !name.is_empty() && name.to_lowercase() != address);
                         Some(Contact { name, address })
                     })
                     .collect()
@@ -160,6 +202,30 @@ mod tests {
     fn refuses_mail_without_a_sender_or_recipient() {
         assert_eq!(parse(b"To: x@y.com\r\n\r\nhi", 0), Err(MessageError::NoSender));
         assert_eq!(parse(b"From: a@b.com\r\n\r\nhi", 0), Err(MessageError::NoRecipient));
+    }
+
+    #[test]
+    fn takes_the_envelope_recipient_when_the_headers_name_none() -> Result<(), MessageError> {
+        let hidden = b"From: a@b.com\r\nSubject: To Bcc only\r\n\r\nhi";
+        assert_eq!(parse_delivered(hidden, 0, Some("Me@Acme.com"))?.recipient, "me@acme.com");
+        assert_eq!(parse_delivered(PLAIN, 0, Some("list@acme.com"))?.recipient, "list@acme.com", "the envelope wins over the headers");
+        Ok(())
+    }
+
+    #[test]
+    fn describes_a_message_it_cannot_read() {
+        let kept = unreadable(b"To: x@y.com\r\nSubject: Undelivered\r\n\r\nhi", 42, "me@acme.com");
+        assert_eq!((kept.from.as_str(), kept.from_name.as_str(), kept.subject.as_str()), ("", "Unknown sender", "Undelivered"));
+        assert_eq!((kept.recipient.as_str(), kept.sent_at), ("me@acme.com", 42));
+        assert_eq!(unreadable(b"", 42, "me@acme.com").subject, "(this message could not be read)");
+    }
+
+    #[test]
+    fn drops_characters_that_reorder_or_hide_words() -> Result<(), MessageError> {
+        let raw = "From: \"Your\u{202e} bank\u{200b}\" <a@b.com>\r\nTo: x@y.com\r\nSubject: Pay\u{2066} now\r\n\r\nhi";
+        let parsed = parse(raw.as_bytes(), 0)?;
+        assert_eq!((parsed.from_name.as_str(), parsed.subject.as_str()), ("Your bank", "Pay now"));
+        Ok(())
     }
 
     #[test]

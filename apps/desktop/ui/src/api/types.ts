@@ -279,9 +279,18 @@ export interface FileToSend {
   fromMessage?: [string, number]
 }
 
-/** Why a send failed, and whether the same message may go through later. Mirrors `SendFailure`. */
+/** A message that went out, with its copy or why none could be kept. Mirrors `SentDto`. */
+export interface SentMessage {
+  message: Message | null
+  copyProblem: string | null
+}
+
+/** Why a send failed. Mirrors `SendFailure`. */
 export interface SendFailure {
+  /** It certainly did not go, and may go through later. */
   retry: boolean
+  /** It may have gone: only the person decides whether to send it again. */
+  unknown: boolean
   message: string
 }
 
@@ -500,6 +509,8 @@ export interface ScheduledMessage {
   /** When it goes, RFC 3339. */
   sendAt: string
   problem: string | null
+  /** Where it stands: `unknown` may have gone, `sentWithoutCopy` went. Neither is sent again by itself. */
+  state: 'waiting' | 'sending' | 'unknown' | 'sentWithoutCopy'
 }
 
 /** A reminder to follow up on a sent message nobody answered. Mirrors `ReminderDto`. */
@@ -546,14 +557,12 @@ export interface UpdateInfo {
   url: string
   /** The installer for this computer. */
   asset: string | null
-  /** True when Install replaces this copy and restarts it; false when it downloads the installer to run. */
+  /** True when Install replaces this copy and restarts it; false when it is fetched from the release's page. */
   inPlace: boolean
 }
 
-/** An installer saved to Downloads; `opens` is false for an AppImage, which is shown in its folder instead. */
-export interface DownloadedUpdate {
-  path: string
-  opens: boolean
-  /** True when it installed in place; the app restarts straight after, so this is rarely seen. */
+/** How an install ended. Mirrors `InstallDto`. */
+export interface InstalledUpdate {
+  /** True when it installed; the app restarts straight after, so this is rarely seen. False when the release has no signed update for this copy. */
   restarting: boolean
 }

@@ -5,7 +5,7 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import type { ExportFormat } from '../constants/ui'
 import { COMMANDS, IMPORT_EXTENSIONS } from './commands'
 import { preview, previewDetail, previewMessages, previewRouting, previewView, previewWorkspaces } from './preview'
-import type { Activity, AgentStatus, AlertChannel, Profile, Template, Writing, Reminder, ScheduledMessage, AlertKind, AvailableDomain, CheckReport, Contact, CryptFlareChoice, CryptFlareStatus, CryptFlareTarget, RevealStatus, SecretKind, DissolveAlias, DissolveIdentity, DissolveIdentityRow, DissolveStatus, MadeDissolveInbox, Draft, FileToSend, ImapAccount, KnownContact, SmtpSecurity, SmtpServer, Sendable, Sender, GatewayDomain, GatewayStatus, ImportReport, MailView, Message, MessageDetail, Place, Rule, Shelf, TagCount, DownloadedUpdate, UpdateInfo, Workspace, WorkspaceEdit } from './types'
+import type { Activity, AgentStatus, AlertChannel, Profile, Template, Writing, Reminder, ScheduledMessage, AlertKind, AvailableDomain, CheckReport, Contact, CryptFlareChoice, CryptFlareStatus, CryptFlareTarget, RevealStatus, SecretKind, DissolveAlias, DissolveIdentity, DissolveIdentityRow, DissolveStatus, MadeDissolveInbox, Draft, FileToSend, ImapAccount, KnownContact, SmtpSecurity, SmtpServer, Sendable, Sender, GatewayDomain, GatewayStatus, ImportReport, MailView, Message, MessageDetail, Place, Rule, SentMessage, Shelf, TagCount, InstalledUpdate, UpdateInfo, Workspace, WorkspaceEdit } from './types'
 
 /**
  * The one door to the Rust side. In the desktop app every call is a Tauri command; in a plain browser (`pnpm dev:ui`)
@@ -131,11 +131,11 @@ export async function checkForUpdate(early: boolean): Promise<UpdateInfo> {
 }
 
 /**
- * Installs a release: in place with a restart where this copy can replace itself (the app never answers then), or by
- * downloading its installer into Downloads and opening it.
+ * Installs a release over this copy and restarts it, once its signature checks out (the app never answers then).
+ * Answers `restarting: false`, having fetched nothing, when there is no signed update for this copy.
  */
-export async function installUpdate(version: string): Promise<DownloadedUpdate> {
-  if (isTauri()) return invoke<DownloadedUpdate>(COMMANDS.installUpdate, { version })
+export async function installUpdate(version: string): Promise<InstalledUpdate> {
+  if (isTauri()) return invoke<InstalledUpdate>(COMMANDS.installUpdate, { version })
   throw new Error('Installing needs the desktop app.')
 }
 
@@ -277,9 +277,9 @@ export async function sendableDomains(): Promise<Sendable[]> {
   return isTauri() ? invoke<Sendable[]>(COMMANDS.sendableDomains) : preview.sendable()
 }
 
-/** Sends a draft. Resolves to the copy kept in Sent; rejects with a `SendFailure`. */
-export async function sendMessage(draft: Draft): Promise<Message> {
-  return isTauri() ? invoke<Message>(COMMANDS.sendMessage, { draft }) : preview.send(draft)
+/** Sends a draft. Resolves once it went, whether or not its copy could be kept; rejects with a `SendFailure`. */
+export async function sendMessage(draft: Draft): Promise<SentMessage> {
+  return isTauri() ? invoke<SentMessage>(COMMANDS.sendMessage, { draft }) : preview.send(draft)
 }
 
 /** People to suggest as recipients. */

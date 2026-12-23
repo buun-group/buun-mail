@@ -87,7 +87,7 @@ export const REFUSALS = {
   cloudflare: 'Cloudflare refused the change. Check the token has Email Routing edit on that domain.',
   relayUnauthorized: 'Send the relay key as Authorization: Bearer <key>.',
   relayDomain: "This relay's mailbox does not own that domain.",
-  relayEnvelope: 'Send the envelope as X-Envelope-From and X-Envelope-To headers.',
+  relayEnvelope: 'Send the envelope as X-Envelope-From (empty for a bounce) and X-Envelope-To headers.',
   upgrade: 'Open this as a WebSocket.',
   nothingHere: 'Nothing here.',
   internal: 'Something went wrong in the gateway. Try again.',

@@ -10,8 +10,8 @@ import { BusyButton } from '../Busy/BusyButton'
 
 /**
  * A newer Buun Mail is out: a pop-up at the top of the toast stack that stays until it is installed or dismissed.
- * Install downloads the installer for this computer and opens it; What's new opens the release's notes. Dismissed, it
- * stays away until the next version.
+ * Install puts it in place of this copy and restarts; a copy that cannot be replaced gets the release's page instead.
+ * What's new opens the release's notes. Dismissed, it stays away until the next version.
  */
 export function UpdatePrompt({ updates }: { updates: UpdateCheck }): ReactNode {
   const { t } = useTranslation('settings')
@@ -24,10 +24,10 @@ export function UpdatePrompt({ updates }: { updates: UpdateCheck }): ReactNode {
       </span>
       <span className="toast__words">
         <span className="toast__text">{t(found.beta ? 'updates.promptBeta' : 'updates.prompt', { version: found.latest })}</span>
-        <span className="toast__detail">{t('updates.promptDetail', { current: found.current })}</span>
+        <span className="toast__detail">{t(found.inPlace ? 'updates.promptDetail' : 'updates.promptDetailPage', { current: found.current })}</span>
         <span className="toast__actions">
-          <BusyButton className="toast__action toast__action--primary" glyph={IconReceive} run={updates.install} busyLabel={t(found.inPlace ? 'updates.installingInPlace' : 'updates.installing')}>
-            {t(found.inPlace ? 'updates.installRestartShort' : 'updates.installShort')}
+          <BusyButton className="toast__action toast__action--primary" glyph={IconReceive} run={updates.install} busyLabel={t(found.inPlace ? 'updates.installingInPlace' : 'updates.openingPage')}>
+            {t(found.inPlace ? 'updates.installRestartShort' : 'updates.getShort')}
           </BusyButton>
           <button type="button" className="toast__action" onClick={() => void openExternal(found.url)}>
             <IconExternal aria-hidden="true" />

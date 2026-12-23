@@ -2,7 +2,8 @@
 //! plain text; and saving one attachment.
 
 use std::fs;
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 
 use buun_mail_message::{body_text, mbox_entry, rfc3339};
 use buun_mail_store::MessageRecord;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Mailbox;
 use crate::error::AppError;
+use crate::paths::{file_error, private_file, private_folder};
 
 /// The shapes an export can take.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -52,11 +54,12 @@ const CSV_COLUMNS: [&str; 9] = ["received_at", "from_name", "from", "to", "subje
 const PREVIEW_LIMIT: usize = 15 * 1024 * 1024;
 
 /// File extensions the system may open with its own app: documents, pictures and archives. Programs and scripts are
-/// never among them, so opening an attachment can never run something a message carried.
-const OPENABLE: [&str; 22] = [
-    "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "txt", "md", "csv", "json", "ics", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods",
-    "zip",
-];
+/// never among them, nor the old Office types, which can carry macros under a name that does not say so.
+const OPENABLE: [&str; 19] =
+    ["pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "txt", "md", "csv", "json", "ics", "rtf", "docx", "xlsx", "pptx", "odt", "ods", "zip"];
+
+/// The folder beside the store that attachments are opened from.
+const OPENED_DIR: &str = "opened";
 
 /// True when an attachment's name ends in an extension the system may open.
 #[must_use]
@@ -93,8 +96,8 @@ impl Mailbox {
         Ok(AttachmentDataDto { name: info.name, mime: info.mime, base64: base64::engine::general_purpose::STANDARD.encode(bytes) })
     }
 
-    /// Writes one attachment to a private folder for this app in the system's temporary folder, and returns its path,
-    /// for the system to open. Refuses a program or script.
+    /// Writes one attachment to a folder of this app's that only this user can open, and returns its path, for the system
+    /// to open. Refuses a program or script. The copy goes with its message, or at the next start.
     ///
     /// # Errors
     ///
@@ -106,11 +109,31 @@ impl Mailbox {
         if !openable(&info.name) {
             return Err(AppError::Unreadable(format!("{} is a kind of file Buun Mail will not open; save it and check it first.", info.name)));
         }
-        let folder = std::env::temp_dir().join("buun-mail-attachments").join(id.get(..16).unwrap_or(id));
-        fs::create_dir_all(&folder).map_err(|source| AppError::File { path: folder.display().to_string(), source })?;
+        let folder = self.opened_folder(id)?;
+        private_folder(&folder).map_err(|source| file_error(&folder, source))?;
         let path = folder.join(&info.name);
-        fs::write(&path, bytes).map_err(|source| AppError::File { path: path.display().to_string(), source })?;
+        private_file(&path).and_then(|mut file| file.write_all(&bytes)).and_then(|()| mark_downloaded(&path)).map_err(|source| file_error(&path, source))?;
         Ok(path)
+    }
+
+    /// Where a message's attachments are opened from.
+    fn opened_folder(&self, id: &str) -> Result<PathBuf, AppError> {
+        Ok(opened_root(self.store.lock()?.raw_folder()).join(id.get(..16).unwrap_or(id)))
+    }
+
+    /// Removes the copies made to open a message's attachments. One still open in another app may stay until the next
+    /// start.
+    pub(super) fn forget_opened(&self, ids: &[String]) {
+        for folder in ids.iter().filter_map(|id| self.opened_folder(id).ok()) {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+
+    /// Removes every copy made to open an attachment.
+    pub fn clear_opened(&self) {
+        if let Ok(store) = self.store.lock() {
+            let _ = fs::remove_dir_all(opened_root(store.raw_folder()));
+        }
     }
 
     /// Saves a new message's attachments into each folder a rule named: never the pictures its text shows, never over
@@ -132,8 +155,11 @@ impl Mailbox {
             let target = Path::new(folder);
             let written = fs::create_dir_all(target).and_then(|()| {
                 files.iter().try_for_each(|(name, bytes)| {
-                    let path = free_path(target, name);
-                    fs::write(path, bytes)
+                    let (path, mut file) = new_file(target, name)?;
+                    file.write_all(bytes)?;
+                    // A drive that cannot hold the mark (an old USB stick) still gets the file.
+                    let _ = mark_downloaded(&path);
+                    Ok(())
                 })
             });
             if let Ok(store) = self.store.lock() {
@@ -155,7 +181,8 @@ impl Mailbox {
         let raw = self.store.lock()?.raw(id)?;
         let (info, bytes) =
             buun_mail_message::attachment(&raw, index).ok_or_else(|| AppError::Unreadable("That attachment is not in the message.".to_owned()))?;
-        fs::write(path, bytes).map_err(|source| AppError::File { path: path.display().to_string(), source })?;
+        fs::write(path, bytes).map_err(|source| file_error(path, source))?;
+        let _ = mark_downloaded(path);
         Ok(info.name)
     }
 
@@ -262,15 +289,50 @@ fn safe_name(name: &str) -> String {
     if trimmed.is_empty() { "attachment".to_owned() } else { trimmed }
 }
 
-/// A path in `folder` for `name` that is not taken: `invoice.pdf`, then `invoice (2).pdf`, and so on.
-fn free_path(folder: &Path, name: &str) -> std::path::PathBuf {
-    let first = folder.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// A new file in `folder` for `name`, never one already there: `invoice.pdf`, then `invoice (2).pdf`, and so on.
+fn new_file(folder: &Path, name: &str) -> io::Result<(PathBuf, fs::File)> {
     let (stem, extension) = name.rsplit_once('.').map_or((name, String::new()), |(stem, extension)| (stem, format!(".{extension}")));
     // Bounded: ten thousand copies of one name is far past any real folder.
-    (2..10_000).map(|number| folder.join(format!("{stem} ({number}){extension}"))).find(|path| !path.exists()).unwrap_or(first)
+    for number in 1..10_000 {
+        let path = folder.join(if number == 1 { name.to_owned() } else { format!("{stem} ({number}){extension}") });
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!("{name} is there ten thousand times")))
+}
+
+/// Where attachments are opened from, given the store's folder of raw messages: beside the store, outside what a backup
+/// holds.
+fn opened_root(raw_folder: &Path) -> PathBuf {
+    raw_folder.parent().and_then(Path::parent).unwrap_or(raw_folder).join(OPENED_DIR)
+}
+
+/// Marks a file as from the internet, as a browser marks a download, so Office opens it in Protected View and
+/// `SmartScreen` checks it before it runs.
+#[cfg(windows)]
+fn mark_downloaded(path: &Path) -> io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+/// Marks a file as from the internet, as a browser marks a download, so Gatekeeper checks it before it runs.
+#[cfg(target_os = "macos")]
+fn mark_downloaded(path: &Path) -> io::Result<()> {
+    // `0083`: downloaded, not yet approved by the person. Then when, in hex, and by what.
+    let value = format!("0083;{:x};Buun Mail;", super::unix_now());
+    let done = std::process::Command::new("/usr/bin/xattr").args(["-w", "com.apple.quarantine", &value]).arg(path).status()?;
+    if done.success() { Ok(()) } else { Err(io::Error::other("the download mark could not be set")) }
+}
+
+/// This system has no such mark.
+#[cfg(not(any(windows, target_os = "macos")))]
+#[allow(clippy::unnecessary_wraps, reason = "the other systems' marks can fail")]
+fn mark_downloaded(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -337,10 +399,45 @@ mod tests {
     fn opens_documents_but_never_programs() {
         assert!(openable("Invoice.PDF"));
         assert!(openable("photo.jpeg"));
+        assert!(openable("letter.docx"));
+        assert!(!openable("letter.doc") && !openable("sheet.xls") && !openable("talk.ppt"), "the old types can hide macros");
         assert!(!openable("setup.exe"));
         assert!(!openable("run.sh"));
         assert!(!openable("invoice.pdf.exe"));
         assert!(!openable("README"));
+    }
+
+    #[test]
+    fn a_saved_file_never_takes_the_place_of_another() {
+        let folder = tempfile::tempdir().unwrap_or_else(|error| unreachable!("temp: {error}"));
+        let names: Vec<_> = (0..3)
+            .filter_map(|_| new_file(folder.path(), "invoice.pdf").ok())
+            .filter_map(|(path, _)| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, ["invoice.pdf", "invoice (2).pdf", "invoice (3).pdf"]);
+    }
+
+    /// Runs on Windows and macOS, where the system has the mark.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn marks_a_file_as_downloaded() {
+        let folder = tempfile::tempdir().unwrap_or_else(|error| unreachable!("temp: {error}"));
+        let (path, _) = new_file(folder.path(), "letter.docx").unwrap_or_else(|error| unreachable!("file: {error}"));
+        mark_downloaded(&path).unwrap_or_else(|error| unreachable!("mark: {error}"));
+        #[cfg(windows)]
+        let mark = {
+            let mut stream = path.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            fs::read_to_string(stream).unwrap_or_default()
+        };
+        #[cfg(target_os = "macos")]
+        let mark = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&path)
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        assert!(mark.contains("ZoneId=3") || mark.contains("Buun Mail"), "{mark}");
     }
 
     #[test]

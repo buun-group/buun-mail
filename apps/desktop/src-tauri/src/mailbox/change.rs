@@ -221,6 +221,7 @@ impl Mailbox {
             gone
         };
         let deleted = gone.len();
+        self.forget_opened(&gone);
         if deleted > 0 {
             self.changed(actor, Changed::Deleted(gone));
         }

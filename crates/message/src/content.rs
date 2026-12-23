@@ -1,8 +1,18 @@
 //! What a message holds beyond its text: its HTML, ready to show with inline images embedded, and its attachments.
 
+use std::collections::HashMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mail_parser::{MessageParser, PartKind};
+
+use crate::words::plain_file_name;
+
+/// The most a message's HTML may grow to with its own pictures embedded.
+const HTML_MOST_BYTES: usize = 32 * 1024 * 1024;
+
+/// What a link to a picture the message carries starts with.
+const CID: &str = "cid:";
 
 /// A message's HTML, with images it carries (`cid:` links) embedded as `data:` addresses, and how many pictures or
 /// styles it would fetch from the internet if allowed.
@@ -36,18 +46,24 @@ pub fn html_view(raw: &[u8]) -> Option<HtmlView> {
     if !message.html_body().any(|part| matches!(part.kind(), PartKind::Html)) {
         return None;
     }
-    let mut html = message.body_html(0)?.into_owned();
-    for part in message.attachments() {
-        let (Some(id), Some(kind)) = (part.content_id(), part.content_type()) else { continue };
-        if kind.ctype() != "image" {
-            continue;
+    let pictures = message
+        .attachments()
+        .filter_map(|part| {
+            let kind = part.content_type().filter(|kind| kind.ctype() == "image")?;
+            let id = part.content_id()?.trim_matches(['<', '>']).to_ascii_lowercase();
+            (!id.is_empty()).then(|| (id, (kind.subtype().unwrap_or("png"), part)))
+        })
+        .collect::<HashMap<_, _>>();
+    let written = message.body_html(0)?;
+    let remote = count_remote(&written);
+    let html = embed(&written, HTML_MOST_BYTES, |id, room| {
+        let (subtype, part) = pictures.get(id)?;
+        // Measured before it is encoded: base64 is four bytes for every three.
+        if part.decoded_len().div_ceil(3).saturating_mul(4) > room {
+            return None;
         }
-        let mime = format!("image/{}", kind.subtype().unwrap_or("png"));
-        let data = format!("data:{mime};base64,{}", STANDARD.encode(part.decoded()));
-        let id = id.trim_matches(['<', '>']);
-        html = replace_ignoring_case(&html, &format!("cid:{id}"), &data);
-    }
-    let remote = count_remote(&html);
+        Some(format!("data:image/{subtype};base64,{}", STANDARD.encode(part.decoded())))
+    });
     Some(HtmlView { html, remote })
 }
 
@@ -86,7 +102,8 @@ pub fn attachment(raw: &[u8], index: usize) -> Option<(AttachmentInfo, Vec<u8>)>
 /// A file name with any folders and characters a file system refuses removed, so saving never writes elsewhere.
 fn file_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    last.chars()
+    plain_file_name(last)
+        .chars()
         .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
         .collect::<String>()
         .trim()
@@ -108,18 +125,27 @@ fn extension_for(mime: &str) -> &str {
     }
 }
 
-/// `text` with every `from` replaced by `to`, matching `from` without regard to ASCII case.
-fn replace_ignoring_case(text: &str, from: &str, to: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let needle = from.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
+/// `html` with each `cid:` link replaced by what `picture` gives for its id (lower case) and the bytes still free, until
+/// the result would pass `most` bytes. A small message can name one large picture thousands of times, so what does not
+/// fit keeps its link and shows as a missing picture. One pass, whatever the number of pictures.
+fn embed(html: &str, most: usize, picture: impl Fn(&str, usize) -> Option<String>) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
     let mut at = 0;
-    while let Some(found) = lower[at..].find(&needle) {
-        out.push_str(&text[at..at + found]);
-        out.push_str(to);
-        at += found + needle.len();
+    while let Some(found) = lower[at..].find(CID) {
+        let link = at + found;
+        let rest = &lower[link + CID.len()..];
+        let id = &rest[..rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '<' | ')' | '&')).unwrap_or(rest.len())];
+        let end = link + CID.len() + id.len();
+        out.push_str(&html[at..link]);
+        let room = most.saturating_sub(out.len() + (html.len() - end));
+        match picture(id, room).filter(|data| data.len() <= room) {
+            Some(data) => out.push_str(&data),
+            None => out.push_str(&html[link..end]),
+        }
+        at = end;
     }
-    out.push_str(&text[at..]);
+    out.push_str(&html[at..]);
     out
 }
 
@@ -157,6 +183,32 @@ mod tests {
         let (_, bytes) = attachment(MIXED, 1).unwrap_or((found[1].clone(), Vec::new()));
         assert!(bytes.starts_with(b"%PDF"));
         assert!(attachment(MIXED, 9).is_none());
+    }
+
+    #[test]
+    fn stops_embedding_before_a_repeated_picture_fills_the_memory() {
+        let data = "data:image/png;base64,AAAA";
+        let html = "<img src=\"cid:a\">".repeat(1000);
+        let out = embed(&html, html.len() + 100, |_, _| Some(data.to_owned()));
+        assert!(out.len() <= html.len() + 100, "{}", out.len());
+        assert!(out.contains(data) && out.contains("cid:a"), "what fits is shown, the rest keeps its link");
+        assert_eq!(embed("<img src='CID:Logo@X'> cid:other", 1000, |id, _| (id == "logo@x").then(|| data.to_owned())), format!("<img src='{data}'> cid:other"));
+    }
+
+    #[test]
+    fn a_small_message_never_becomes_a_huge_page() {
+        let picture = STANDARD.encode(vec![0_u8; 300_000]);
+        let links = "<img src=\"cid:a\">".repeat(2_000);
+        let raw = format!(
+            "From: a@b.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n--r\r\nContent-Type: text/html\r\n\r\n{links}\r\n--r\r\nContent-Type: image/png\r\nContent-ID: <a>\r\nContent-Transfer-Encoding: base64\r\n\r\n{picture}\r\n--r--\r\n"
+        );
+        let size = html_view(raw.as_bytes()).map_or(0, |view| view.html.len());
+        assert!((300_000..=HTML_MOST_BYTES).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn an_attachment_name_hides_nothing() {
+        assert_eq!(file_name("invoice\u{202e}fdp.exe"), "invoicefdp.exe");
     }
 
     #[test]

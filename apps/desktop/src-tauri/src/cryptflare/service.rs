@@ -146,10 +146,15 @@ impl CryptFlareService {
         }))
     }
 
-    pub(super) fn save(&self, saved: &CryptFlareSettings) -> Result<(), AppError> {
-        settings::save(&self.0.config_folder, saved)?;
-        *self.0.settings.lock()? = saved.clone();
-        Ok(())
+    /// Changes the settings: read, edited and saved under one lock, so an edit made meanwhile elsewhere is never lost.
+    /// Never call anything slow inside `edit`. When the save fails, nothing has changed.
+    pub(super) fn change<T>(&self, edit: impl FnOnce(&mut CryptFlareSettings) -> T) -> Result<T, AppError> {
+        let mut settings = self.0.settings.lock()?;
+        let mut next = settings.clone();
+        let result = edit(&mut next);
+        settings::save(&self.0.config_folder, &next)?;
+        *settings = next;
+        Ok(result)
     }
 
     pub(super) fn snapshot(&self) -> Result<CryptFlareSettings, String> {
@@ -220,7 +225,7 @@ impl CryptFlareService {
         } else if saved.client_id.is_empty() || saved.client_redirect != oauth::REGISTERED_REDIRECT {
             saved.client_id = oauth::register(&metadata).map_err(|error| error.to_string())?;
             oauth::REGISTERED_REDIRECT.clone_into(&mut saved.client_redirect);
-            self.save(&saved).map_err(|error| error.to_string())?;
+            self.keep_server(&saved)?;
         }
         let way_back = oauth::Return::open().map_err(|error| error.to_string())?;
         let pair = oauth::pkce().map_err(|error| error.to_string())?;
@@ -242,19 +247,24 @@ impl CryptFlareService {
         drop(waiting);
         let tokens = oauth::exchange(&metadata, &request, &code, &pair.verifier, unix_now()).map_err(|error| error.to_string())?;
         let who = Api::new(&api_base, &tokens.access).whoami().map_err(|error| error.to_string())?;
-        // Another organisation: the workspace chosen before is not there.
-        if saved.account.as_ref().is_some_and(|account| account.org_id != who.org_id) {
-            saved.target = None;
-        }
-        saved.account = Some(Account {
+        let account = Account {
             org_name: who.organisation.map(|organisation| organisation.name).filter(|name| !name.is_empty()).unwrap_or_else(|| who.org_id.clone()),
             org_id: who.org_id,
             scope: tokens.scope.unwrap_or_else(|| SCOPES.to_owned()),
             access_token: tokens.access,
             refresh_token: tokens.refresh,
             expires_at: tokens.expires_at,
-        });
-        self.save(&saved).map_err(|error| error.to_string())?;
+        };
+        // The browser was out for minutes: only what signing in decides is written, over the settings as they are now.
+        self.keep_server(&saved)?;
+        self.change(|now| {
+            // Another organisation: the workspace chosen before is not there.
+            if now.account.as_ref().is_some_and(|before| before.org_id != account.org_id) {
+                now.target = None;
+            }
+            now.account = Some(account);
+        })
+        .map_err(|error| error.to_string())?;
         if let (old_client, Some(old_refresh)) = before
             && !old_client.is_empty()
             && old_client != saved.client_id
@@ -266,21 +276,35 @@ impl CryptFlareService {
         self.status().map_err(|error| error.to_string())
     }
 
+    /// Keeps which server and client the app signs in with, and nothing else of `chosen`.
+    fn keep_server(&self, chosen: &CryptFlareSettings) -> Result<(), String> {
+        self.change(|now| {
+            now.issuer.clone_from(&chosen.issuer);
+            now.api.clone_from(&chosen.api);
+            now.client_id.clone_from(&chosen.client_id);
+            now.client_redirect.clone_from(&chosen.client_redirect);
+        })
+        .map_err(|error| error.to_string())
+    }
+
     /// Signs out: hands the refresh token back and forgets it, with every save still waiting (they hold passwords).
     ///
     /// # Errors
     ///
     /// [`AppError`] when the settings cannot be written.
     pub fn disconnect(&self) -> Result<CryptFlareStatusDto, AppError> {
-        let mut saved = self.0.settings.lock()?.clone();
-        if let Some(account) = saved.account.take()
-            && let Ok(metadata) = self.metadata(&saved)
+        let before = self.change(|saved| {
+            let before = saved.clone();
+            saved.account = None;
+            saved.pending.clear();
+            saved.save_identities = false;
+            before
+        })?;
+        if let Some(account) = &before.account
+            && let Ok(metadata) = self.metadata(&before)
         {
-            oauth::revoke(&metadata, &saved.client_id, &account.refresh_token);
+            oauth::revoke(&metadata, &before.client_id, &account.refresh_token);
         }
-        saved.pending.clear();
-        saved.save_identities = false;
-        self.save(&saved)?;
         *self.0.problem.lock()? = None;
         self.status()
     }
@@ -315,14 +339,14 @@ impl CryptFlareService {
     ///
     /// [`AppError`] when the settings cannot be written.
     pub fn set_target(&self, target: TargetDto) -> Result<CryptFlareStatusDto, AppError> {
-        let mut saved = self.0.settings.lock()?.clone();
-        saved.target = Some(Target {
-            workspace_id: target.workspace_id,
-            workspace_name: target.workspace_name,
-            environment_id: target.environment_id,
-            environment_name: target.environment_name,
-        });
-        self.save(&saved)?;
+        self.change(|saved| {
+            saved.target = Some(Target {
+                workspace_id: target.workspace_id,
+                workspace_name: target.workspace_name,
+                environment_id: target.environment_id,
+                environment_name: target.environment_name,
+            });
+        })?;
         *self.0.problem.lock()? = None;
         self.wake();
         self.status()
@@ -334,22 +358,22 @@ impl CryptFlareService {
     ///
     /// [`AppError`] when the settings cannot be written.
     pub fn set_save_identities(&self, on: bool) -> Result<CryptFlareStatusDto, AppError> {
-        let mut saved = self.0.settings.lock()?.clone();
-        saved.save_identities = on;
-        self.save(&saved)?;
+        self.change(|saved| saved.save_identities = on)?;
         self.status()
     }
 
     /// Hears an identity change: queued, then written in the background, while saving identities is on and an
     /// organisation is connected. Never blocks the caller.
     pub fn identity_changed(&self, change: &IdentityChange) {
-        let Ok(mut saved) = self.snapshot() else { return };
-        if !saved.save_identities || saved.account.is_none() {
-            return;
-        }
-        let Some((key, save)) = entry::save_for(change, &saved.written, &rfc3339(unix_now())) else { return };
-        entry::queue(&mut saved.pending, key, save);
-        if self.save(&saved).is_ok() {
+        let queued = self.change(|saved| {
+            if !saved.save_identities || saved.account.is_none() {
+                return false;
+            }
+            let Some((key, save)) = entry::save_for(change, &saved.written, &rfc3339(unix_now())) else { return false };
+            entry::queue(&mut saved.pending, key, save);
+            true
+        });
+        if matches!(queued, Ok(true)) {
             self.wake();
         }
     }
@@ -361,18 +385,20 @@ impl CryptFlareService {
     ///
     /// Why nothing could be queued, such as not connected.
     pub fn save_identities_now(&self, records: Vec<IdentityRecord>) -> Result<usize, String> {
-        let mut saved = self.snapshot()?;
-        if saved.account.is_none() {
-            return Err(CfError::NotConnected.to_string());
-        }
-        let mut queued = 0;
-        for record in records {
-            if let Some((key, save)) = entry::save_for(&IdentityChange::Saved(record), &saved.written, "") {
-                entry::queue(&mut saved.pending, key, save);
-                queued += 1;
-            }
-        }
-        self.save(&saved).map_err(|error| error.to_string())?;
+        let queued = self
+            .change(|saved| {
+                saved.account.as_ref()?;
+                let mut queued = 0;
+                for record in records {
+                    if let Some((key, save)) = entry::save_for(&IdentityChange::Saved(record), &saved.written, "") {
+                        entry::queue(&mut saved.pending, key, save);
+                        queued += 1;
+                    }
+                }
+                Some(queued)
+            })
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| CfError::NotConnected.to_string())?;
         self.wake();
         Ok(queued)
     }

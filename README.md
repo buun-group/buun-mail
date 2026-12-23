@@ -67,7 +67,7 @@ phone apps are built and published, and [CHANGELOG.md](CHANGELOG.md) what each r
 | Conversations | Replies grouped into one thread |
 | Search | Full text across every folder (SQLite FTS5) |
 | HTML mail | In a sealed frame; remote images blocked until you allow them |
-| Sender checks | SPF, DKIM and DMARC as the receiving server saw them |
+| Sender checks | SPF, DKIM and DMARC as your own gateway's mail server saw them. "Verified" means DMARC passed for the shown sender; mail from elsewhere shows none |
 | Attachments | Previews; documents open in your own app, programs never |
 | Notes | A private note on any message |
 

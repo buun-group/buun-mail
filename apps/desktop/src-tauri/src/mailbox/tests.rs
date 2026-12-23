@@ -175,12 +175,13 @@ fn a_new_install_starts_from_a_generic_example() -> Result<(), AppError> {
 }
 
 #[test]
-fn keeps_each_message_size_and_sender_checks_and_catches_up_older_mail() -> Result<(), AppError> {
+fn keeps_each_message_size_and_believes_no_checks_of_unknown_origin() -> Result<(), AppError> {
     let (_folder, mailbox) = mailbox();
-    let raw = b"Authentication-Results: mx.example; spf=pass; dkim=pass; dmarc=fail\r\nFrom: a@shop.example\r\nTo: hello@acme.example\r\nSubject: Code\r\nMessage-ID: <c1@shop.example>\r\n\r\nYour code is 1234\r\n";
+    let raw = b"Authentication-Results: mx.example; spf=pass; dkim=pass; dmarc=pass\r\nFrom: a@shop.example\r\nTo: hello@acme.example\r\nSubject: Code\r\nMessage-ID: <c1@shop.example>\r\n\r\nYour code is 1234\r\n";
     let taken = mailbox.take_in(raw, "hello@flung.dev", 1_795_000_000)?.unwrap_or_else(|| unreachable!("new mail"));
     assert_eq!(taken.size, i64::try_from(raw.len()).ok());
-    assert_eq!(taken.checks.as_ref().map(|checks| (checks.spf, checks.dkim, checks.dmarc)), Some((Some("pass"), Some("pass"), Some("fail"))));
+    assert_eq!(taken.checks, None, "a header the sender may have written shows nothing");
+    assert_eq!(mailbox.open_message(&taken.id)?.authentication, None);
 
     // Mail stored before sizes were kept is filled in by the catch-up.
     {
@@ -192,7 +193,30 @@ fn keeps_each_message_size_and_sender_checks_and_catches_up_older_mail() -> Resu
     }
     assert!(mailbox.catch_up(10)? >= 1);
     let caught = mailbox.store.lock()?.get(&taken.id)?;
-    assert_eq!((caught.size, caught.checks.as_deref()), (i64::try_from(raw.len()).ok(), Some("spf=pass dkim=pass dmarc=fail by=mx.example")));
+    assert_eq!((caught.size, caught.checks), (i64::try_from(raw.len()).ok(), None));
+    Ok(())
+}
+
+#[test]
+fn opens_an_attachment_from_a_private_folder_and_clears_it_away() -> Result<(), AppError> {
+    let (folder, mailbox) = mailbox();
+    let raw = b"From: a@shop.example\r\nTo: hello@flung.dev\r\nSubject: Plan\r\nMessage-ID: <p1@shop.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHere.\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"plan.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n--b--\r\n";
+    let taken = mailbox.take_in(raw, "hello@flung.dev", 1_795_000_000)?.unwrap_or_else(|| unreachable!("new mail"));
+    let path = mailbox.attachment_to_open(&taken.id, 0)?;
+    assert!(path.starts_with(folder.path().join("opened")), "{path:?}");
+    assert_eq!(mailbox.attachment_to_open(&taken.id, 0)?, path, "opening it twice is fine");
+    assert_eq!(fs::read(&path).unwrap_or_default(), b"%PDF-1.4");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &std::path::Path| fs::metadata(path).map(|found| found.permissions().mode() & 0o777).ok();
+        assert_eq!((mode(&path), path.parent().and_then(mode), mode(&folder.path().join("opened"))), (Some(0o600), Some(0o700), Some(0o700)));
+    }
+    mailbox.delete_forever(std::slice::from_ref(&taken.id), &Actor::You)?;
+    assert!(!path.exists(), "it goes with its message");
+    fs::create_dir_all(folder.path().join("opened/left")).unwrap_or_else(|error| unreachable!("{error}"));
+    mailbox.clear_opened();
+    assert!(!folder.path().join("opened").exists());
     Ok(())
 }
 

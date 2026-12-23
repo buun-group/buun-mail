@@ -8,7 +8,8 @@ store knows nothing about parsing or routing.
 
 Code here follows:
 - [Error handling](../../../../.standards/docs/standards/core/error-handling.md) - `StoreError` separates the index, the files and a missing id
-- [Resilience](../../../../.standards/docs/standards/core/resilience.md) - a raw file is written through a rename before its row, so a row never points at nothing
+- [Resilience](../../../../.standards/docs/standards/core/resilience.md) - a raw file is written, flushed to the disk and renamed before its row, and the row is flushed too, so stored means stored
+- [Security](../../../../.standards/docs/standards/core/security.md) - the folder is 0700 and every file 0600 from creation
 - [Testing strategy](../../../../.standards/docs/standards/core/testing-strategy.md) - `tests/store.rs` runs against a real folder
 
 ## Contents

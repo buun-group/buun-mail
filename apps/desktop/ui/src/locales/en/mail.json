@@ -456,7 +456,16 @@
     "openedDetail": "Finish there to leave {{list}}.",
     "mailed": "Unsubscribe email sent",
     "failed": "Could not unsubscribe",
-    "tip": "Stop mail from {{list}}"
+    "tip": "Stop mail from {{list}}",
+    "confirm": {
+      "title": "Send this email to unsubscribe?",
+      "body": "This sender takes people off its list by email. The email goes from {{from}}, in the sender's words, so check who gets it and what it says.",
+      "to": "To",
+      "subject": "Subject",
+      "text": "Message",
+      "noText": "(no text)",
+      "send": "Send email"
+    }
   },
   "later": {
     "sending_one": "{{count}} to send",
@@ -476,6 +485,14 @@
     "remindAt": "Reminder {{when}}",
     "sent": "Sent",
     "notSent": "Not sent",
+    "stateSending": "Being sent now",
+    "stateUnknown": "It may have been sent: it was handed over and no answer came back. It is not sent again unless you ask.",
+    "stateSentWithoutCopy": "Sent, but no copy could be saved.",
+    "again": "Send it again?",
+    "againDetail": "\"{{subject}}\" may have been sent already. Sending it again can deliver it twice.",
+    "againDo": "Send again",
+    "clear": "Clear",
+    "clearLabel": "Clear {{subject}} from this list",
     "scheduledFor": "Scheduled for {{when}}",
     "dueTitle": "No reply yet",
     "dueDetail": "{{to}} has not answered \"{{subject}}\".",

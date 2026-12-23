@@ -1,8 +1,8 @@
 //! Taking mail in: parse it, route it, run the rules, store it. Every source (a file today, the Cloudflare Worker and IMAP next)
 //! goes through [`ingest`], so a message is placed the same way whichever door it came through.
 
-use buun_mail_message::{MessageError, authentication, body_text, is_mbox, parse, split_mbox, thread_ids};
-use buun_mail_routing::{Address, Envelope, Router};
+use buun_mail_message::{MessageError, authentication, body_text, is_mbox, parse_delivered, split_mbox, thread_ids, unreadable};
+use buun_mail_routing::{Address, Envelope, Router, UNSORTED_WORKSPACE};
 use buun_mail_rules::{CheckedRule, Facts, evaluate};
 use buun_mail_store::{Activity, Inserted, MessageRecord, Placement, Shelf, Store, StoreError};
 use thiserror::Error;
@@ -34,7 +34,13 @@ pub struct Incoming<'a> {
     /// Where the source says it belongs, such as a disposable inbox's own folder; routing is then skipped. Rules
     /// still run and may move it.
     pub placed: Option<&'a Placement>,
+    /// The name the server that took it in signs its sender checks with, when this source hands over exactly what that
+    /// server wrote. Without it no check the message carries is believed.
+    pub checked_by: Option<&'a str>,
 }
+
+/// The tag on a message kept as it came because it could not be read.
+const UNREADABLE_TAG: &str = "unreadable";
 
 /// A message that was new: what was stored, and whether a rule asked for it to stay quiet.
 #[derive(Debug, Clone)]
@@ -56,8 +62,8 @@ pub struct Arrived {
 ///
 /// [`IngestError`] when the message cannot be read or routed, or the store fails.
 pub fn ingest(incoming: Incoming<'_>, router: &Router, rules: &[CheckedRule], store: &Store) -> Result<Option<Arrived>, IngestError> {
-    let parsed = parse(incoming.raw, incoming.received_at)?;
-    let to = incoming.envelope_to.map_or_else(|| parsed.recipient.clone(), str::to_lowercase);
+    let parsed = parse_delivered(incoming.raw, incoming.received_at, incoming.envelope_to)?;
+    let to = parsed.recipient.clone();
     let envelope = Envelope {
         from: Address::parse(&parsed.from).map_err(|_| IngestError::Address(parsed.from.clone()))?,
         to: Address::parse(&to).map_err(|_| IngestError::Address(to.clone()))?,
@@ -105,22 +111,84 @@ pub fn ingest(incoming: Incoming<'_>, router: &Router, rules: &[CheckedRule], st
         thread_size: 1,
         snoozed_until: None,
         size: i64::try_from(incoming.raw.len()).ok(),
-        checks: authentication(incoming.raw).map(|found| found.summary()),
+        checks: incoming.checked_by.and_then(|receiver| authentication(incoming.raw, receiver)).map(|found| found.summary()),
     };
     if store.insert(&record, incoming.raw)? == Inserted::Duplicate {
         return Ok(None);
     }
-    file_for_reading(store, &record, incoming.raw)?;
+    // It is stored. Search catches up by itself, and neither that nor the log is worth calling it lost.
+    let _ = file_for_reading(store, &record, incoming.raw);
     for name in &outcome.fired {
-        store.log(&Activity {
+        let _ = store.log(&Activity {
             at: incoming.received_at,
             actor: format!("rule:{name}"),
             action: "apply".to_owned(),
             detail: format!("\"{}\"", record.subject),
-        })?;
+        });
     }
     // Mail a rule put in the trash (a blocked sender) is never announced.
     Ok(Some(Arrived { record, quiet: outcome.quiet || outcome.trash, alerts: outcome.alerts, save_to: outcome.save_to }))
+}
+
+/// As [`ingest`], for mail whose source forgets it once it is taken: a message that cannot be read or routed is kept as
+/// it came, tagged [`UNREADABLE_TAG`], where its recipient's mail goes. `delivered_to` is that recipient when neither
+/// the envelope nor the message names one. Rules never run on it.
+///
+/// # Errors
+///
+/// [`StoreError`] alone: the message is not stored, and the source must keep it.
+pub fn ingest_or_keep(
+    incoming: Incoming<'_>,
+    delivered_to: &str,
+    router: &Router,
+    rules: &[CheckedRule],
+    store: &Store,
+) -> Result<Option<Arrived>, StoreError> {
+    let reason = match ingest(incoming, router, rules, store) {
+        Ok(taken) => return Ok(taken),
+        Err(IngestError::Store(error)) => return Err(error),
+        Err(reason) => reason,
+    };
+    let parsed = unreadable(incoming.raw, incoming.received_at, incoming.envelope_to.unwrap_or(delivered_to));
+    let route =
+        Address::parse(&parsed.recipient).ok().map(|to| router.route(&Envelope { from: Address::parse(&parsed.from).unwrap_or_else(|_| to.clone()), to }));
+    let placement = incoming
+        .placed
+        .cloned()
+        .unwrap_or_else(|| Placement { workspace: route.as_ref().map_or(UNSORTED_WORKSPACE, |found| found.workspace.as_str()).to_owned(), folder: None });
+    let record = MessageRecord {
+        id: parsed.id,
+        placement,
+        matched: route.and_then(|found| found.matched.map(ToString::to_string)).filter(|_| incoming.placed.is_none()),
+        folder_matched: None,
+        from_name: parsed.from_name,
+        from: parsed.from,
+        to: parsed.recipient,
+        subject: parsed.subject,
+        preview: parsed.preview,
+        sent_at: parsed.sent_at,
+        message_id: parsed.message_id,
+        unread: true,
+        starred: false,
+        shelf: Shelf::Active,
+        tags: vec![UNREADABLE_TAG.to_owned()],
+        thread_id: None,
+        thread_size: 1,
+        snoozed_until: None,
+        size: i64::try_from(incoming.raw.len()).ok(),
+        checks: None,
+    };
+    if store.insert(&record, incoming.raw)? == Inserted::Duplicate {
+        return Ok(None);
+    }
+    let _ = file_for_reading(store, &record, incoming.raw);
+    let _ = store.log(&Activity {
+        at: incoming.received_at,
+        actor: "app".to_owned(),
+        action: "unreadable".to_owned(),
+        detail: format!("\"{}\" kept as it came: {reason}", record.subject),
+    });
+    Ok(Some(Arrived { record, quiet: false, alerts: Vec::new(), save_to: Vec::new() }))
 }
 
 /// A file's messages: every message in an `.mbox`, or the file itself when it is one message.
@@ -137,8 +205,9 @@ pub fn messages_in(bytes: &[u8]) -> Vec<Vec<u8>> {
 /// [`StoreError`] when the index cannot be written.
 pub fn file_for_reading(store: &Store, record: &MessageRecord, raw: &[u8]) -> Result<(), StoreError> {
     let ids = thread_ids(raw);
-    store.link(&record.id, ids.message_id.as_deref(), &ids.parents())?;
-    store.index_text(&record.id, &record.subject, &format!("{} {} {}", record.from_name, record.from, record.to), &body_text(raw))
+    // The words first: a message without a conversation is what the next start looks for and files again.
+    store.index_text(&record.id, &record.subject, &format!("{} {} {}", record.from_name, record.from, record.to), &body_text(raw))?;
+    store.link(&record.id, ids.message_id.as_deref(), &ids.parents()).map(|_| ())
 }
 
 /// How much of a message's words a rule looks at: plenty for any receipt or notice, bounded for a huge one.

@@ -9,7 +9,9 @@ name: Build
 #
 # A beta (0.6.0-beta.2) builds the same minus .rpm and .msi: neither format accepts a pre-release version.
 #
-# Signing is optional and off until the secrets exist: APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
+# The updater's key (TAURI_SIGNING_PRIVATE_KEY) is given to the sign job alone, which builds nothing.
+#
+# System signing is optional and off until the secrets exist: APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
 # APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID for macOS notarisation. Unsigned builds run, but macOS and Windows warn on
 # first open.
 
@@ -133,51 +135,83 @@ jobs:
             fi
           done
 
-      # The updater's key signs each installer the app can update itself from (.sig beside it), and the action
-      # gathers them into the release's latest.json, which the app reads to install in place.
+      # Built without the updater's key: a build runs code from every dependency, and whoever holds that key can replace
+      # every installed copy. The sign job below signs the finished files instead.
+      - name: Leave signing to the sign job
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs")
+            const file = "apps/desktop/src-tauri/tauri.conf.json"
+            const config = JSON.parse(fs.readFileSync(file, "utf8"))
+            config.bundle.createUpdaterArtifacts = false
+            fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n")
+          '
+
       - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The action packs the .app itself now. Without this, macOS tar adds ._ files that break its signature.
+          COPYFILE_DISABLE: '1'
         with:
           projectPath: apps/desktop
           tauriScript: pnpm exec tauri
           args: ${{ inputs.beta && matrix.beta-args || matrix.args }}
           releaseId: ${{ steps.find.outputs.id }}
-          uploadUpdaterJson: true
-          updaterJsonPreferNsis: true
+          uploadUpdaterJson: false
 
-  # tauri-action writes each installer URL in latest.json as a GitHub API URL, and the API allows 60 unauthenticated
-  # calls an hour per address: past that, the app's in-place update fails with 403 Forbidden. Once every build has
-  # added its entry, the manifest is rewritten to the public download links, which have no such limit. The release is
-  # still a draft here, so nobody reads latest.json while it is replaced.
-  updater-urls:
-    name: Public links in latest.json
+  # Signs what the app updates itself from, bound to this version, and writes latest.json with public links (a GitHub
+  # API URL allows 60 calls an hour per address). The release is still a draft here, so nobody reads it half done.
+  # The key is given to one step, which runs the Tauri command line and nothing else.
+  sign:
+    name: Sign the updates
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     env:
       TAG: ${{ inputs.tag }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Rewrite latest.json
+      - name: Fetch the finished files
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
-          if [ -z "$id" ]; then echo "::error::No release for $TAG."; exit 1; fi
-          gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" > "$RUNNER_TEMP/assets.json"
-          manifest=$(jq -r '.[] | select(.name == "latest.json") | .id' "$RUNNER_TEMP/assets.json")
-          if [ -z "$manifest" ]; then echo "::error::The release for $TAG has no latest.json."; exit 1; fi
-          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$manifest" > "$RUNNER_TEMP/latest.json"
-          node tools/updater-urls.mjs "$RUNNER_TEMP/latest.json" "$RUNNER_TEMP/assets.json" "$GITHUB_REPOSITORY" "$TAG" > "$RUNNER_TEMP/public.json"
-          if cmp -s "$RUNNER_TEMP/latest.json" "$RUNNER_TEMP/public.json"; then echo "latest.json already uses public links."; exit 0; fi
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$manifest"
-          gh api -X POST -H 'Content-Type: application/json' --input "$RUNNER_TEMP/public.json" \
-            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=latest.json" > /dev/null
-          jq -r '.platforms | to_entries[] | "\(.key)  \(.value.url)"' "$RUNNER_TEMP/public.json"
+          mkdir "$RUNNER_TEMP/files"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq .assets > "$RUNNER_TEMP/assets.json"
+          node tools/updater-manifest.mjs files "$TAG" "$RUNNER_TEMP/assets.json" > "$RUNNER_TEMP/names.txt"
+          while read -r name; do
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$RUNNER_TEMP/files"
+          done < "$RUNNER_TEMP/names.txt"
 
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # For the Tauri command line, checked against the lockfile. No package's own scripts run.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Sign
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set, so no copy could update to $TAG."; exit 1; fi
+          while read -r name; do
+            node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${TAG#v}" "$RUNNER_TEMP/files/$name" > /dev/null
+            test -s "$RUNNER_TEMP/files/$name.sig"
+          done < "$RUNNER_TEMP/names.txt"
+
+      # Building a tag again replaces what the last run attached.
+      - name: Attach the signatures and latest.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node tools/updater-manifest.mjs manifest "$TAG" "$RUNNER_TEMP/assets.json" "$RUNNER_TEMP/files" "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/files/latest.json"
+          gh release upload "$TAG" "$RUNNER_TEMP"/files/*.sig "$RUNNER_TEMP/files/latest.json" --repo "$GITHUB_REPOSITORY" --clobber
+          jq -r '.platforms | to_entries[] | "\(.key)  \(.value.url)"' "$RUNNER_TEMP/files/latest.json"

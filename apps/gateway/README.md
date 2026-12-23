@@ -36,7 +36,7 @@ key (`bmr_...`). The desktop client is `apps/desktop/src-tauri/src/sync/gateway.
 | `POST /v1/domains` `{ "domain": "acme.example" }` | Claims a zone: turns Email Routing on if needed, keeps the old catch-all, points it here |
 | `POST /v1/domains` `{ "domain": "other.example", "via": "relay" }` | Records a domain from another Cloudflare account, whose relay hands its mail over; nothing changes in Cloudflare |
 | `DELETE /v1/domains/:domain` | Gives a zone back: restores the catch-all it had before |
-| `POST /v1/relay/messages` | For a relay, with its key: the raw message as the body, `X-Envelope-From` and `X-Envelope-To` headers; taken only for a domain the relay's mailbox owns |
+| `POST /v1/relay/messages` | For a relay, with its key: the raw message as the body, `X-Envelope-From` (empty for a bounce) and `X-Envelope-To` headers; taken only for a domain the relay's mailbox owns |
 | `GET /v1/stream` (WebSocket) | Sends `{"type":"arrived","id":"mml_..."}` for each new message (tried three times); answers `ping` with `{"type":"pong"}` by auto-response, which never wakes the Durable Object. Apps collect on each note and each connection, so they never need to poll |
 | `GET /health` | `{"ok":true}`, no token, reads nothing |
 | `GET /openapi.json` | The OpenAPI 3.1 document for every route above, no token, reads nothing |

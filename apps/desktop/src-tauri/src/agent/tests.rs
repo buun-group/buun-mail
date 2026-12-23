@@ -6,16 +6,19 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use buun_mail_routing::Router;
+use buun_mail_rules::{Action, Rule, When};
 use buun_mail_store::Store;
 use serde_json::{Value, json};
 
 use super::server::AgentServer;
 use super::settings::AgentSettings;
-use crate::mailbox::Mailbox;
+use crate::error::AppError;
+use crate::mailbox::{Actor, Mailbox};
 use crate::paths::TEST_ROUTING;
 
 struct Harness {
     _folder: tempfile::TempDir,
+    mailbox: Arc<Mailbox>,
     server: AgentServer,
     port: u16,
     token: String,
@@ -27,9 +30,9 @@ fn harness() -> Harness {
     let store = Store::open(&folder.path().join("store")).unwrap_or_else(|error| unreachable!("store: {error}"));
     let mailbox = Arc::new(Mailbox::new(router, store, folder.path().join("workspaces.toml")).unwrap_or_else(|error| unreachable!("mailbox: {error}")));
     let settings = AgentSettings { enabled: true, port: 0, token: "test-token".to_owned() };
-    let server = AgentServer::new(mailbox, None);
+    let server = AgentServer::new(Arc::clone(&mailbox), None);
     let port = server.start(&settings).unwrap_or_else(|error| unreachable!("start: {error}"));
-    Harness { _folder: folder, server, port, token: settings.token }
+    Harness { _folder: folder, mailbox, server, port, token: settings.token }
 }
 
 /// Sends one raw HTTP request and returns the status code and body.
@@ -100,4 +103,31 @@ fn adds_a_rule_and_reports_a_bad_one_as_a_tool_error() {
 
     let unknown = rpc(&harness, "tools/call", &json!({ "name": "delete_everything", "arguments": {} }));
     assert_eq!(unknown.pointer("/result/isError"), Some(&json!(true)));
+}
+
+#[test]
+fn an_agent_cannot_make_a_rule_that_writes_files_alerts_or_trashes() -> Result<(), AppError> {
+    let harness = harness();
+    let add = |rule: &Value| rpc(&harness, "tools/call", &json!({ "name": "add_rule", "arguments": { "rule": rule } }));
+    let when = json!({ "from": "*@attacker.example" });
+    for action in
+        [json!({ "type": "saveAttachments", "folder": "/tmp/autostart" }), json!({ "type": "alert", "channel": "alert-1" }), json!({ "type": "trash" })]
+    {
+        let refused = add(&json!({ "name": "Helpful", "when": when, "actions": [{ "type": "markRead" }, action] }));
+        assert_eq!(refused.pointer("/result/isError"), Some(&json!(true)), "{refused}");
+        assert!(refused.to_string().contains("ask the person"), "{refused}");
+    }
+    assert!(harness.mailbox.rules()?.is_empty(), "nothing was saved");
+
+    // Nor take over, or quietly switch off, one the person made.
+    let own = Rule::new(
+        "Invoices",
+        When { from: Some("*@shop.example".to_owned()), ..When::default() },
+        vec![Action::SaveAttachments { folder: "/tmp/invoices".to_owned() }],
+    );
+    let own = harness.mailbox.save_rule(own, &Actor::You)?;
+    let refused = add(&json!({ "id": own.id, "name": "Invoices", "when": when, "actions": [{ "type": "markRead" }] }));
+    assert_eq!(refused.pointer("/result/isError"), Some(&json!(true)), "{refused}");
+    assert_eq!(harness.mailbox.rules()?, vec![own]);
+    Ok(())
 }

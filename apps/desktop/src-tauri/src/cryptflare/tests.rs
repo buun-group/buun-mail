@@ -357,3 +357,25 @@ fn signs_in_on_cryptflare_as_its_own_verified_client_and_registers_anywhere_else
         assert_eq!(first_party_client(issuer), None, "{issuer}");
     }
 }
+
+#[test]
+fn a_change_made_while_tokens_refresh_is_kept() {
+    let setup = setup();
+    let mut saved = settings::load(setup.folder.path());
+    if let Some(account) = saved.account.as_mut() {
+        account.expires_at = 0;
+    }
+    settings::save(setup.folder.path(), &saved).unwrap_or_else(|error| unreachable!("{error}"));
+    let service = CryptFlareService::new(setup.folder.path().to_path_buf(), Box::new(|_| Ok(())));
+    // The fake holds its answers while it is locked, so the change lands in the middle of the refresh.
+    let held = setup.fake.lock().unwrap_or_else(|error| unreachable!("{error}"));
+    let refreshing = service.clone();
+    let other = thread::spawn(move || refreshing.workspaces());
+    thread::sleep(std::time::Duration::from_millis(300));
+    service.identity_changed(&IdentityChange::Saved(record(Some("pw-1"))));
+    drop(held);
+    assert!(other.join().is_ok_and(|listed| listed.is_ok()));
+    let kept = settings::load(setup.folder.path());
+    assert_eq!(kept.account.map(|account| account.refresh_token), Some("rt-2".to_owned()));
+    assert!(kept.pending.contains_key(KEY), "the identity saved meanwhile still waits");
+}

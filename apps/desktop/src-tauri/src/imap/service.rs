@@ -183,14 +183,14 @@ impl ImapService {
                 let entry = progress.entry(account.id.clone()).or_default();
                 entry.last_checked = Some(buun_mail_message::rfc3339(unix_now()));
                 match &outcome {
-                    Ok((_, _, found)) => {
-                        entry.problem = None;
-                        entry.received += u32::try_from(found.len()).unwrap_or(u32::MAX);
+                    Ok(taken) => {
+                        entry.problem.clone_from(&taken.problem);
+                        entry.received += u32::try_from(taken.arrived.len()).unwrap_or(u32::MAX);
                     }
                     Err(error) => entry.problem = Some(error.to_string()),
                 }
             }
-            if let Ok((uid_validity, last_uid, found)) = outcome {
+            if let Ok(Taken { uid_validity, last_uid, arrived: found, .. }) = outcome {
                 if let Ok(mut accounts) = self.0.accounts.lock()
                     && let Some(saved) = accounts.iter_mut().find(|saved| saved.id == account.id)
                 {
@@ -212,9 +212,9 @@ impl ImapService {
 }
 
 /// One collection from one mailbox: the messages after the last one taken (or its newest [`FIRST_TAKE`] the first time,
-/// or when the server renumbered them), never marked read on the server. Returns the folder's UIDVALIDITY, the
-/// highest number now taken, and what arrived to announce.
-pub(super) fn collect(account: &ImapAccount, mailbox: &Mailbox) -> Result<(u32, u32, Vec<MessageDto>), ImapError> {
+/// or when the server renumbered them), never marked read on the server. It stops at the first message it cannot fetch
+/// or store, so the next check starts from that one and none is passed over.
+pub(super) fn collect(account: &ImapAccount, mailbox: &Mailbox) -> Result<Taken, ImapError> {
     let mut session = ImapSession::connect(&account.host, account.port, account.security)?;
     session.login(&account.username, &account.password)?;
     let opened = session.examine(&account.folder)?;
@@ -223,18 +223,37 @@ pub(super) fn collect(account: &ImapAccount, mailbox: &Mailbox) -> Result<(u32, 
     if start == 0 && uids.len() > FIRST_TAKE {
         uids.drain(..uids.len() - FIRST_TAKE);
     }
-    let mut last = start;
-    let mut arrived = Vec::new();
+    let mut taken = Taken { uid_validity: opened.uid_validity, last_uid: start, arrived: Vec::new(), problem: None };
     for uid in uids {
-        if let Some(raw) = session.fetch(uid)? {
-            match mailbox.take_in_from_headers(&raw, unix_now()) {
-                Ok(Some(message)) => arrived.push(message),
-                Ok(None) => {}
-                Err(error) => mailbox.note_unreadable(&format!("{} message {uid}", account.name), &error.to_string()),
+        match session.fetch(uid) {
+            Ok(Some(raw)) => match mailbox.take_in_from_headers(&raw, &account.username, unix_now()) {
+                Ok(new) => taken.arrived.extend(new),
+                Err(error) => {
+                    taken.problem = Some(format!("A message could not be saved here and stays on the server: {error}"));
+                    break;
+                }
+            },
+            Ok(None) => mailbox.note_source_problem(&format!("{} message {uid}", account.name), "gone, or too large to fetch"),
+            Err(error) => {
+                taken.problem = Some(error.to_string());
+                break;
             }
         }
-        last = uid;
+        taken.last_uid = uid;
     }
     session.logout();
-    Ok((opened.uid_validity, last, arrived))
+    Ok(taken)
+}
+
+/// What one collection brought, how far it came, and what stopped it, if anything.
+#[derive(Debug)]
+pub(super) struct Taken {
+    /// The folder's UIDVALIDITY.
+    pub(super) uid_validity: u32,
+    /// The highest number now taken.
+    pub(super) last_uid: u32,
+    /// What arrived to announce.
+    pub(super) arrived: Vec<MessageDto>,
+    /// Why it stopped before the end.
+    pub(super) problem: Option<String>,
 }

@@ -64,20 +64,49 @@ function store(key: string, list: unknown[]): void {
 }
 
 const newId = (): string => `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-const failureOf = (error: unknown): SendFailure => (typeof error === 'object' && error !== null && 'message' in error ? { retry: Boolean((error as SendFailure).retry), message: String((error as SendFailure).message) } : { retry: true, message: String(error) })
+/** An answer that does not say it is safe to try again is treated as a message that may have gone. */
+const failureOf = (error: unknown): SendFailure => {
+  if (typeof error === 'object' && error !== null && 'message' in error && 'retry' in error) {
+    const { retry, unknown, message } = error as SendFailure
+    return { retry: retry && !unknown, unknown, message }
+  }
+  return { retry: false, unknown: true, message: error instanceof Error ? error.message : String(error) }
+}
+
+/** The message as written, without what the outbox or the drafts noted on it. */
+const plain = ({ sending: _sending, unsure: _unsure, ...written }: Composing): Composing => written
+
+/** What was saved, once. A message the app was sending when it stopped may have gone, so it comes back as a draft that says so. */
+function restore(): { drafts: Composing[]; outbox: Composing[] } {
+  const saved = load<Composing>(STORAGE_KEYS.outbox)
+  const drafts = load<Composing>(STORAGE_KEYS.drafts)
+  const stopped = saved.filter((item) => item.sending === true)
+  if (stopped.length === 0) return { drafts, outbox: saved }
+  const all = [...stopped.map((item): Composing => ({ ...plain(item), unsure: true })), ...drafts.filter((item) => !stopped.some((known) => known.id === item.id))]
+  const outbox = saved.filter((item) => item.sending !== true)
+  store(STORAGE_KEYS.drafts, all)
+  store(STORAGE_KEYS.outbox, outbox)
+  return { drafts: all, outbox }
+}
 
 /**
  * Writing mail: one compose window at a time, saved as a draft as it changes; Send with a few seconds to Undo; and an
- * outbox that keeps a message Resend could not take (offline, busy) and tries again every minute and when the
- * computer comes back online. A refused message reopens with the reason.
+ * outbox that keeps a message that certainly did not go (offline, the service busy) and tries again every minute and
+ * when the computer comes back online. A refused message reopens with the reason, and so does one that may have gone:
+ * that one is never tried again by itself.
  */
 export function useCompose(workspaces: readonly Workspace[], sendable: readonly Sendable[], onSent: (message: Message) => void, currentWorkspace: string | null = null): Compose {
   const { t } = useTranslation('compose')
   const [open, setOpen] = useState<Composing | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [minimized, setMinimized] = useState(false)
-  const [drafts, setDrafts] = useState<Composing[]>(() => load<Composing>(STORAGE_KEYS.drafts))
-  const [outbox, setOutbox] = useState<Composing[]>(() => load<Composing>(STORAGE_KEYS.outbox))
+  const [restored] = useState(restore)
+  const [drafts, setDrafts] = useState<Composing[]>(restored.drafts)
+  const [outbox, setOutbox] = useState<Composing[]>(restored.outbox)
+  // The outbox as it is this moment, saved before a message is handed over and not at the next render.
+  const queue = useRef(restored.outbox)
+  // The messages being sent now, so the timer, the online listener and Send never send one twice.
+  const inFlight = useRef(new Set<string>())
 
   const saveDrafts = useCallback((next: (current: Composing[]) => Composing[]) => {
     setDrafts((current) => {
@@ -88,16 +117,14 @@ export function useCompose(workspaces: readonly Workspace[], sendable: readonly 
   }, [])
 
   const saveOutbox = useCallback((next: (current: Composing[]) => Composing[]) => {
-    setOutbox((current) => {
-      const list = next(current)
-      store(STORAGE_KEYS.outbox, list)
-      return list
-    })
+    queue.current = next(queue.current)
+    store(STORAGE_KEYS.outbox, queue.current)
+    setOutbox(queue.current)
   }, [])
 
   const show = (composing: Composing): void => {
     setOpen(composing)
-    setError(null)
+    setError(composing.unsure === true ? t('unsure') : null)
     setMinimized(false)
   }
 
@@ -148,36 +175,47 @@ export function useCompose(workspaces: readonly Workspace[], sendable: readonly 
     })
   }
 
-  // The latest outbox and callbacks, for the retry timer and the online listener.
-  const latest = useRef({ outbox, onSent })
+  // The latest callback, for a send that ends after a render.
+  const latest = useRef({ onSent })
   useEffect(() => {
-    latest.current = { outbox, onSent }
+    latest.current = { onSent }
   })
 
-  /** Hands one message to Resend now: Sent on success, the outbox on a failure worth retrying, back to the person on a refusal. */
+  /** Hands one message over now: Sent on success, the outbox when it certainly did not go, back to the person on a refusal or when it may have gone. */
   const deliver = useCallback(
-    (composing: Composing, fromOutbox: boolean) => {
+    (item: Composing, fromOutbox: boolean) => {
+      const composing = plain(item)
+      if (inFlight.current.has(composing.id)) return
+      inFlight.current.add(composing.id)
+      const others = (current: Composing[]): Composing[] => current.filter((known) => known.id !== composing.id)
+      saveOutbox((current) => [{ ...composing, sending: true }, ...others(current)])
       sendMessage(composing.draft)
-        .then((sent) => {
-          if (fromOutbox) saveOutbox((current) => current.filter((item) => item.id !== composing.id))
+        .then(({ message, copyProblem }) => {
+          saveOutbox(others)
+          if (message === null) {
+            toast({ text: t('sentNoCopy'), detail: copyProblem ?? '', tone: 'problem' })
+            return
+          }
           toast({ text: t('sent'), detail: composing.draft.to.map((person) => person.address).join(', '), tone: 'done', glyph: IconSend })
-          latest.current.onSent(sent)
-          if (composing.remindDays !== undefined) void remindIfNoReply(sent.id, composing.remindDays)
+          latest.current.onSent(message)
+          if (composing.remindDays !== undefined) void remindIfNoReply(message.id, composing.remindDays).catch(() => undefined)
         })
         .catch((cause: unknown) => {
           const failure = failureOf(cause)
           if (failure.retry) {
-            saveOutbox((current) => [composing, ...current.filter((item) => item.id !== composing.id)])
+            saveOutbox((current) => [composing, ...others(current)])
             if (!fromOutbox) toast({ text: t('queued'), detail: failure.message, tone: 'info' })
             return
           }
-          if (fromOutbox) saveOutbox((current) => current.filter((item) => item.id !== composing.id))
-          saveDrafts((current) => [composing, ...current.filter((item) => item.id !== composing.id)])
-          setOpen(composing)
+          saveOutbox(others)
+          const back: Composing = failure.unknown ? { ...composing, unsure: true } : composing
+          saveDrafts((current) => [back, ...others(current)])
+          setOpen(back)
           setMinimized(false)
-          setError(failure.message)
-          toast({ text: t('refused'), detail: failure.message, tone: 'problem' })
+          setError(failure.unknown ? t('unsure') : failure.message)
+          toast({ text: t(failure.unknown ? 'maybeSent' : 'refused'), detail: failure.message, tone: 'problem' })
         })
+        .finally(() => inFlight.current.delete(composing.id))
     },
     [saveDrafts, saveOutbox, t],
   )
@@ -247,16 +285,17 @@ export function useCompose(workspaces: readonly Workspace[], sendable: readonly 
   }, [])
 
   // Tries the outbox again every minute while it holds something, and the moment the computer is back online.
+  const waiting = outbox.filter((item) => item.sending !== true).length
   useEffect(() => {
-    if (outbox.length === 0) return
-    const retry = (): void => latest.current.outbox.forEach((item) => deliver(item, true))
+    if (waiting === 0) return
+    const retry = (): void => queue.current.forEach((item) => deliver(item, true))
     const timer = window.setInterval(retry, RETRY_MS)
     window.addEventListener('online', retry)
     return () => {
       window.clearInterval(timer)
       window.removeEventListener('online', retry)
     }
-  }, [outbox.length, deliver])
+  }, [waiting, deliver])
 
   return {
     open,
@@ -275,6 +314,6 @@ export function useCompose(workspaces: readonly Workspace[], sendable: readonly 
     setRemind,
     drafts,
     deleteDraft,
-    waiting: outbox.length,
+    waiting,
   }
 }
