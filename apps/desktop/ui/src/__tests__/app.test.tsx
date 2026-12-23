@@ -77,10 +77,10 @@ describe('collecting a mailbox over IMAP', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /^Gmail/ })[0] as HTMLElement)
     expect(await screen.findByDisplayValue('imap.gmail.com')).toBeTruthy()
     expect(screen.getByDisplayValue('993')).toBeTruthy()
-    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'me@gmail.com' } })
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'me@example.com' } })
     fireEvent.change(screen.getByLabelText('Password or app password'), { target: { value: 'app-password' } })
     fireEvent.click(screen.getByRole('button', { name: 'Connect' }))
-    expect(await screen.findByText('me@gmail.com @ imap.gmail.com:993')).toBeTruthy()
+    expect(await screen.findByText('me@example.com @ imap.gmail.com:993')).toBeTruthy()
   })
 })
 

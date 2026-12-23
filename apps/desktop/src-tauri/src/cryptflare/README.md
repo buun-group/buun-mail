@@ -12,7 +12,7 @@ Code here follows:
 |---|---|
 | [Security](../../../../../.standards/docs/standards/core/security.md) | Tokens, the client id and every waiting value sealed at rest; private details only in the encrypted value |
 | [Resilience](../../../../../.standards/docs/standards/core/resilience.md) | A save kept until written, retried with a growing wait; a refusal stops the pass |
-| [Concurrency](../../../../../.standards/docs/standards/core/concurrency-async.md) | One refresh at a time (a refresh token works once), one pass over the queue at a time |
+| [Concurrency](../../../../../.standards/docs/standards/core/concurrency-async.md) | One refresh at a time (a refresh token works once), one pass over the queue at a time, and every settings change read, edited and saved under one lock (`change`) |
 | [Error handling](../../../../../.standards/docs/standards/core/error-handling.md) | `CfError` in words for Settings |
 
 ## What is saved

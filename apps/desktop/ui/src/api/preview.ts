@@ -1,4 +1,4 @@
-import type { Activity, AgentStatus, AlertChannel, Profile, Template, Writing, Reminder, ScheduledMessage, AlertKind, Contact, RevealStatus, DissolveAlias, DissolveIdentities, DissolveIdentity, DissolveIdentityRow, DissolveInbox, DissolveStatus, MadeDissolveInbox, Persona, Draft, ImapAccount, KnownContact, SmtpServer, MailView, Message, MessageDetail, Place, Rule, Sendable, Sender, TagCount, Workspace, WorkspaceEdit } from './types'
+import type { Activity, AgentStatus, AlertChannel, Profile, Template, Writing, Reminder, ScheduledMessage, AlertKind, Contact, RevealStatus, DissolveAlias, DissolveIdentities, DissolveIdentity, DissolveIdentityRow, DissolveInbox, DissolveStatus, MadeDissolveInbox, Persona, Draft, ImapAccount, KnownContact, SentMessage, SmtpServer, MailView, Message, MessageDetail, Place, Rule, Sendable, Sender, TagCount, Workspace, WorkspaceEdit } from './types'
 import { cryptflare } from './preview-cryptflare'
 
 /**
@@ -313,7 +313,7 @@ const REMINDERS: Reminder[] = []
 const later = {
   list: (): ScheduledMessage[] => SCHEDULED.map((item) => ({ ...item })),
   schedule: (draft: Draft, at: Date): ScheduledMessage[] => {
-    SCHEDULED.push({ id: `later-${SCHEDULED.length + 1}`, from: draft.from.address, to: draft.to.map((person) => person.address), subject: draft.subject, sendAt: at.toISOString(), problem: null })
+    SCHEDULED.push({ id: `later-${SCHEDULED.length + 1}`, from: draft.from.address, to: draft.to.map((person) => person.address), subject: draft.subject, sendAt: at.toISOString(), problem: null, state: 'waiting' })
     return later.list()
   },
   cancel: (id: string): ScheduledMessage[] => {
@@ -403,13 +403,13 @@ export const preview = {
     return preview.senders()
   },
   sendable: (): Sendable[] => SENDERS.flatMap((sender) => sender.domains.filter((domain) => domain.status === 'verified' || domain.status === 'entered').map((domain) => ({ domain: domain.name, signature: sender.signature }))),
-  send: (draft: Draft): Message => {
+  send: (draft: Draft): SentMessage => {
     const sent: Message = {
       id: `sent-${Date.now()}`, workspace: 'buun', folder: 'Sent', fromName: draft.from.name ?? draft.from.address, from: draft.from.address, to: draft.to[0]?.address ?? '',
       matched: null, folderMatched: null, subject: draft.subject, preview: draft.text.slice(0, 120), receivedAt: new Date().toISOString(), unread: false, starred: false, shelf: 'active', tags: [], threadId: null, threadSize: 1, snoozedUntil: null, size: null, checks: null,
     }
     MESSAGES.push(sent)
-    return { ...sent }
+    return { message: { ...sent }, copyProblem: null }
   },
   thread: (threadId: string): Message[] => MESSAGES.filter((message) => message.threadId === threadId).map((message) => ({ ...message })),
   searchAll: (query: string): Message[] => {

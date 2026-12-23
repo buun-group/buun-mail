@@ -187,3 +187,26 @@ fn sends_a_daily_digest_once_a_day_at_its_local_time() {
     thread::sleep(Duration::from_millis(150));
     assert_eq!(seen.lock().map_or(0, |log| log.len()), 1, "once a day");
 }
+
+#[test]
+fn a_strangers_words_never_ring_a_channel_or_make_a_link() {
+    let setup = setup();
+    let (base, seen) = fake_service();
+    let _ = setup.alerts.add("Slack", AlertKind::Slack, BTreeMap::new(), &format!("{base}/slack"));
+    let _ = setup.alerts.add("Discord", AlertKind::Discord, BTreeMap::new(), &format!("{base}/discord"));
+    let rule = Rule::new(
+        "Everything",
+        When { to: Some("*@gunspec.io".to_owned()), ..When::default() },
+        vec![Action::Alert { channel: "alert-1".to_owned() }, Action::Alert { channel: "alert-2".to_owned() }],
+    );
+    setup.mailbox.save_rule(rule, &Actor::You).unwrap_or_else(|error| unreachable!("rule: {error}"));
+    let raw = b"From: a@b.example\r\nTo: hello@gunspec.io\r\nSubject: <!channel> @everyone <https://evil.example|Sign in> & go\r\nMessage-ID: <m1@b.example>\r\n\r\nHi\r\n";
+    let _ = setup.mailbox.take_in(raw, "hello@gunspec.io", 1_795_000_000);
+    let log = wait_for(&seen, 2);
+    let body =
+        |path: &str| log.iter().find(|entry| entry.1 == path).and_then(|entry| serde_json::from_str::<serde_json::Value>(&entry.3).ok()).unwrap_or_default();
+    let slack = body("/slack")["text"].as_str().unwrap_or_default().to_owned();
+    assert!(slack.contains("&lt;!channel&gt; @everyone &lt;https://evil.example|Sign in&gt; &amp; go"), "{slack}");
+    assert!(!slack.contains('<'), "{slack}");
+    assert_eq!(body("/discord")["allowed_mentions"], serde_json::json!({ "parse": [] }));
+}

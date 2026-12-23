@@ -14,6 +14,10 @@ export interface Composing {
   updatedAt: string
   /** After it is sent, remind if nobody answers within this many days. */
   remindDays?: number
+  /** In the outbox: it was being sent. Found so at the next start, nobody saw how that ended. */
+  sending?: true
+  /** In the drafts: it was sent and no answer came back, so it may have gone. */
+  unsure?: true
 }
 
 /** The message being answered or forwarded, as the reader holds it. */

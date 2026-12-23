@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { checkForUpdate, installUpdate } from '../api/client'
+import { checkForUpdate, installUpdate, openExternal } from '../api/client'
 import type { UpdateInfo } from '../api/types'
 import { STORAGE_KEYS, UPDATE_CHECK_DELAY_MS, UPDATE_CHECK_EVERY_MS } from '../constants/ui'
 import type { UpdateChannel } from '../constants/ui'
@@ -15,7 +15,7 @@ export interface UpdateCheck {
   problem: string | null
   /** Checks now; rejects with the reason, so a button can show it failed. */
   checkNow: () => Promise<UpdateInfo>
-  /** Downloads the found release's installer and opens it; rejects with the reason. */
+  /** Installs the found release when it is signed for this copy, or opens its page; rejects with the reason. */
   install: () => Promise<void>
   /** True while a newer release is found and the person has not dismissed it: the pop-up shows. */
   prompting: boolean
@@ -52,8 +52,8 @@ function writeChecked(checked: Checked): void {
 /**
  * Looks for a newer Buun Mail on the project's releases pages, on the chosen channel (stable, or early releases with
  * betas): shortly after starting and then once a day while turned on, plus whenever the person asks or changes the
- * channel. A newer release shows a pop-up until it is installed or dismissed (once per version), and can be downloaded
- * and opened from here.
+ * channel. A newer release shows a pop-up until it is installed or dismissed (once per version), and can be
+ * installed from here.
  */
 export function useUpdateCheck(enabled: boolean, channel: UpdateChannel): UpdateCheck {
   const { t } = useTranslation('settings')
@@ -108,10 +108,14 @@ export function useUpdateCheck(enabled: boolean, channel: UpdateChannel): Update
   const install = useCallback(async () => {
     if (found === null || !found.newer) return
     try {
-      const saved = await installUpdate(found.latest)
+      // Only a signed update is ever installed from here. Without one the release's page opens, and nothing is fetched.
+      const installed = found.inPlace && (await installUpdate(found.latest)).restarting
+      if (!installed) {
+        await openExternal(found.url)
+        toast({ text: t('updates.pageOpened', { version: found.latest }), tone: 'info', glyph: IconRegenerate })
+      }
       setDismissed(found.latest)
       writeChecked({ at: readChecked().at, told: found.latest })
-      toast({ text: t(saved.opens ? 'updates.opened' : 'updates.saved', { version: found.latest }), detail: saved.path, tone: 'done', glyph: IconRegenerate })
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason)
       toast({ text: t('updates.installFailed', { version: found.latest }), detail: message, tone: 'problem' })

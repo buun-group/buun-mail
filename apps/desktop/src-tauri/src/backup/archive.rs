@@ -6,6 +6,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use super::seal::{Opener, Sealer};
+use crate::paths::{private_file, private_folder};
 
 /// Where the app keeps what a backup holds.
 #[derive(Debug, Clone)]
@@ -52,7 +53,7 @@ fn files_under(root: &Path) -> io::Result<Vec<String>> {
 /// When a file cannot be read or the backup cannot be written.
 pub fn create(paths: &BackupPaths, to: &Path, passphrase: &str) -> io::Result<usize> {
     let partial = to.with_extension("partial");
-    let mut sealer = Sealer::new(BufWriter::new(File::create(&partial)?), passphrase)?;
+    let mut sealer = Sealer::new(BufWriter::new(private_file(&partial)?), passphrase)?;
     let mut count = 0;
     for (prefix, root) in [("config", &paths.config), ("store", &paths.store)] {
         for relative in files_under(root)? {
@@ -94,7 +95,10 @@ fn safe_path(name: &str) -> Option<PathBuf> {
 /// A wrong passphrase, a damaged or edited file, or a staging folder that cannot be written. Nothing is left staged then.
 pub fn stage_restore(paths: &BackupPaths, from: &Path, passphrase: &str) -> io::Result<usize> {
     let staging = paths.pending();
-    let _ = fs::remove_dir_all(&staging);
+    match fs::remove_dir_all(&staging) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     let unpacked = unpack(&staging, from, passphrase);
     if unpacked.is_err() {
         let _ = fs::remove_dir_all(&staging);
@@ -124,9 +128,10 @@ fn unpack(staging: &Path, from: &Path, passphrase: &str) -> io::Result<usize> {
         let size = u64::from_le_bytes(size);
         let target = staging.join(relative);
         if let Some(folder) = target.parent() {
-            fs::create_dir_all(folder)?;
+            private_folder(folder)?;
         }
-        let mut out = File::create(&target)?;
+        // Private from the start: this holds the key to every saved password, and all the mail.
+        let mut out = private_file(&target)?;
         let copied = io::copy(&mut (&mut opener).take(size), &mut out)?;
         if copied != size {
             return Err(io::Error::other("The backup is cut short."));
@@ -138,7 +143,7 @@ fn unpack(staging: &Path, from: &Path, passphrase: &str) -> io::Result<usize> {
     if opener.read(&mut rest)? != 0 {
         return Err(io::Error::other("The backup is damaged."));
     }
-    File::create(staging.join("READY"))?;
+    private_file(&staging.join("READY"))?;
     Ok(count)
 }
 
@@ -154,7 +159,7 @@ pub fn apply_pending(paths: &BackupPaths, now: i64) -> io::Result<bool> {
         return Ok(false);
     }
     let kept = staging.parent().unwrap_or(&staging).join(format!("before-restore-{now}"));
-    fs::create_dir_all(&kept)?;
+    private_folder(&kept)?;
     for (name, live) in [("config", &paths.config), ("store", &paths.store)] {
         if live.exists() {
             fs::rename(live, kept.join(name))?;
@@ -162,7 +167,7 @@ pub fn apply_pending(paths: &BackupPaths, now: i64) -> io::Result<bool> {
         let staged = staging.join(name);
         if staged.exists() {
             if let Some(parent) = live.parent() {
-                fs::create_dir_all(parent)?;
+                private_folder(parent)?;
             }
             fs::rename(&staged, live)?;
         }

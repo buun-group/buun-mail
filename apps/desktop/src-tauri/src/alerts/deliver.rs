@@ -67,6 +67,11 @@ fn lines(message: &MessageDto) -> (String, String) {
     (title, format!("From {from}\nTo {}\nIn {place}\n\n{preview}", message.to))
 }
 
+/// Text as Slack shows it letter for letter: `<!channel>`, `<@person>` and `<https://...|label>` all need the brackets.
+fn slack_plain(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn agent() -> Agent {
     Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().new_agent()
 }
@@ -107,11 +112,12 @@ pub fn deliver(channel: &AlertChannel, message: &MessageDto, send: &SendService)
 pub fn deliver_text(channel: &AlertChannel, title: &str, body: &str, payload: &serde_json::Value, send: &SendService) -> Result<(), String> {
     let (title, body) = (title.to_owned(), body.to_owned());
     let text = format!("{title}\n{body}");
+    // A stranger chose these words: none may ring a whole channel or pass for a link the service made.
     match channel.kind {
-        AlertKind::Slack => answered(agent().post(channel.secret.trim()).send_json(json!({ "text": text })), "Slack"),
+        AlertKind::Slack => answered(agent().post(channel.secret.trim()).send_json(json!({ "text": slack_plain(&text) })), "Slack"),
         AlertKind::Discord => {
             let content: String = text.chars().take(1900).collect();
-            answered(agent().post(channel.secret.trim()).send_json(json!({ "content": content })), "Discord")
+            answered(agent().post(channel.secret.trim()).send_json(json!({ "content": content, "allowed_mentions": { "parse": [] } })), "Discord")
         }
         AlertKind::Webhook => answered(agent().post(channel.secret.trim()).send_json(payload), "The webhook"),
         AlertKind::Ntfy => {

@@ -295,3 +295,57 @@ fn keeps_a_note_on_a_conversation_and_drops_an_empty_one() -> Result<(), StoreEr
     assert_eq!(store.note("t1")?, None);
     Ok(())
 }
+
+#[test]
+fn gives_a_message_its_bytes_back_when_they_went_missing() -> Result<(), StoreError> {
+    let (_folder, store) = store()?;
+    let message = record("aa11", "acme", None, 10);
+    store.insert(&message, b"raw bytes")?;
+    let file = store.raw_folder().join("aa").join("aa11.eml");
+    std::fs::write(&file, b"raw")?;
+    assert_eq!(store.insert(&message, b"raw bytes")?, Inserted::Duplicate);
+    assert_eq!(store.raw("aa11")?, b"raw bytes", "a file cut short is written again");
+    std::fs::remove_file(&file)?;
+    store.insert(&message, b"raw bytes")?;
+    assert_eq!(store.raw("aa11")?, b"raw bytes");
+    Ok(())
+}
+
+#[test]
+fn stores_nothing_when_the_bytes_cannot_be_written() -> Result<(), StoreError> {
+    let (folder, store) = store()?;
+    std::fs::write(folder.path().join("raw"), b"a file where the folder should be")?;
+    assert!(store.insert(&record("aa11", "acme", None, 10), b"raw bytes").is_err());
+    assert!(matches!(store.get("aa11"), Err(StoreError::NotFound(_))));
+    Ok(())
+}
+
+#[test]
+fn forgets_sender_checks_an_earlier_version_took_from_any_header() -> Result<(), StoreError> {
+    let folder = tempfile::tempdir()?;
+    let message = MessageRecord { size: Some(9), checks: Some("dmarc=pass by=forged.example".to_owned()), ..record("aa11", "acme", None, 10) };
+    Store::open(folder.path())?.insert(&message, b"raw bytes")?;
+    rusqlite::Connection::open(folder.path().join("index.sqlite"))?.pragma_update(None, "user_version", 7)?;
+    let kept = Store::open(folder.path())?.get("aa11")?;
+    assert_eq!((kept.checks, kept.size), (None, Some(9)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_mail_readable_by_this_user_alone() -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &std::path::Path| std::fs::metadata(path).map(|found| found.permissions().mode() & 0o777);
+    let folder = tempfile::tempdir()?;
+    let inside = folder.path().join("store");
+    std::fs::create_dir(&inside)?;
+    std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o755))?;
+    let store = Store::open(&inside)?;
+    store.insert(&record("aa11", "acme", None, 10), b"raw bytes")?;
+    assert_eq!(mode(&inside)?, 0o700, "one an earlier version left open is closed");
+    assert_eq!(mode(&inside.join("raw"))?, 0o700);
+    for file in ["index.sqlite", "index.sqlite-wal", "raw/aa/aa11.eml"] {
+        assert_eq!(mode(&inside.join(file))?, 0o600, "{file}");
+    }
+    Ok(())
+}

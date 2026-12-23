@@ -34,7 +34,7 @@ export function DraftsList({ compose }: { compose: Compose }): ReactNode {
                   <span className="message-row__subject">
                     <span className="message-row__subject-text">{item.draft.subject || t('noSubject')}</span>
                   </span>
-                  <span className="message-row__preview">{item.draft.text.trim().split('\n')[0]}</span>
+                  <span className="message-row__preview">{item.unsure === true ? t('drafts.unsure') : item.draft.text.trim().split('\n')[0]}</span>
                 </button>
                 <button type="button" className="drafts__delete" aria-label={t('drafts.delete')} onClick={() => compose.deleteDraft(item.id)}>
                   <IconDelete aria-hidden="true" />

@@ -1,12 +1,11 @@
 //! The store itself: insert, list, read, mark read.
 
-use std::fs;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::StoreError;
-use crate::raw::RawFiles;
+use crate::raw::{RawFiles, close_to_others, private_empty_file, private_folder};
 use crate::record::{Activity, Addressed, MessageRecord, Placement, Shelf, StoredRule, UnreadCount, View};
 use crate::schema::migrate;
 
@@ -53,9 +52,14 @@ impl Store {
     ///
     /// [`StoreError`] when the folder cannot be created or the index cannot be opened.
     pub fn open(folder: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(folder)?;
+        // Private from the start: SQLite gives its log files the index file's own mode.
+        private_folder(folder)?;
+        close_to_others(folder)?;
+        private_empty_file(&folder.join(INDEX_FILE))?;
         let mut index = Connection::open(folder.join(INDEX_FILE))?;
         index.pragma_update(None, "journal_mode", "WAL")?;
+        // Every commit reaches the disk before it returns: a gateway forgets mail once it is stored here.
+        index.pragma_update(None, "synchronous", "FULL")?;
         index.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut index)?;
         Ok(Self { index, raw: RawFiles::new(folder.join(RAW_DIR)) })
@@ -77,17 +81,22 @@ impl Store {
         self.raw.root()
     }
 
-    /// Stores a message and its raw bytes. The same bytes twice store once.
+    /// Stores a message and its raw bytes, and returns once both are on the disk. The same bytes twice store once.
     ///
     /// # Errors
     ///
     /// [`StoreError`] when the file or the row cannot be written.
     pub fn insert(&self, record: &MessageRecord, raw: &[u8]) -> Result<Inserted, StoreError> {
         if self.contains(&record.id)? {
+            // A row whose bytes went missing or were cut short by a crash gets them back before the source lets go.
+            if !self.raw.holds(&record.id, raw) {
+                self.raw.write(&record.id, raw)?;
+            }
             return Ok(Inserted::Duplicate);
         }
         // The file first: a row must never point at bytes that are not there.
         self.raw.write(&record.id, raw)?;
+        let together = self.index.unchecked_transaction()?;
         self.index.execute(
             &format!("INSERT INTO messages ({INSERT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
             params![
@@ -111,6 +120,7 @@ impl Store {
             ],
         )?;
         self.add_tags(&record.id, &record.tags)?;
+        together.commit()?;
         Ok(Inserted::New)
     }
 
@@ -455,7 +465,7 @@ impl Store {
                UNION ALL \
                SELECT '' AS name, to_address AS address, COUNT(*) AS seen, MAX(sent_at) AS latest FROM messages \
                  WHERE folder = 'Sent' AND shelf != 'trashed' GROUP BY to_address \
-             ) WHERE address LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\' \
+             ) WHERE address != '' AND (address LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\') \
              GROUP BY address ORDER BY SUM(seen) DESC, address LIMIT ?2",
         )?;
         let rows = statement.query_map(params![pattern, i64::try_from(limit).unwrap_or(0)], |row| {

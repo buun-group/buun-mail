@@ -9,7 +9,7 @@ use buun_mail_routing::Router;
 use buun_mail_store::Store;
 
 use super::client::{ImapError, ImapSecurity, ImapSession};
-use super::service::collect;
+use super::service::{Taken, collect};
 use super::settings::ImapAccount;
 use crate::mailbox::Mailbox;
 use crate::paths::TEST_ROUTING;
@@ -109,12 +109,12 @@ fn refuses_a_wrong_password_and_plain_text_elsewhere() {
 fn collects_only_what_is_new_and_files_it_by_its_recipient() {
     let port = fake_server();
     let (_folder, mailbox) = mailbox();
-    let (validity, last, arrived) = collect(&account(port, 5), &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
-    assert_eq!((validity, last), (42, 7));
+    let Taken { uid_validity, last_uid, arrived, problem } = collect(&account(port, 5), &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
+    assert_eq!((uid_validity, last_uid, problem), (42, 7, None));
     assert_eq!(arrived.iter().map(|message| message.subject.as_str()).collect::<Vec<_>>(), vec!["Message 6", "Message 7"]);
     assert!(arrived.iter().all(|message| message.workspace == "flung"));
-    let (_, again, nothing) = collect(&account(port, 7), &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
-    assert_eq!((again, nothing.len()), (7, 0));
+    let again = collect(&account(port, 7), &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
+    assert_eq!((again.last_uid, again.arrived.len()), (7, 0));
 }
 
 #[test]
@@ -123,6 +123,19 @@ fn starts_over_when_the_server_renumbers() {
     let (_folder, mailbox) = mailbox();
     let mut stale = account(port, 99);
     stale.uid_validity = 1;
-    let (_, last, arrived) = collect(&stale, &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
-    assert_eq!((last, arrived.len()), (7, 3));
+    let taken = collect(&stale, &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
+    assert_eq!((taken.last_uid, taken.arrived.len()), (7, 3));
+}
+
+#[test]
+fn stays_at_a_message_it_could_not_store() {
+    let port = fake_server();
+    let (folder, mailbox) = mailbox();
+    let raw = folder.path().join("store").join("raw");
+    std::fs::write(&raw, b"").unwrap_or_else(|error| unreachable!("block: {error}"));
+    let taken = collect(&account(port, 5), &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
+    assert_eq!((taken.last_uid, taken.arrived.len(), taken.problem.is_some()), (5, 0, true), "nothing is counted as taken");
+    std::fs::remove_file(&raw).unwrap_or_else(|error| unreachable!("free: {error}"));
+    let taken = collect(&account(port, taken.last_uid), &mailbox).unwrap_or_else(|error| unreachable!("collect: {error}"));
+    assert_eq!((taken.last_uid, taken.arrived.len(), taken.problem), (7, 2, None));
 }

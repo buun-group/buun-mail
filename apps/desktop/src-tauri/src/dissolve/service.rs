@@ -337,7 +337,7 @@ impl DissolveService {
         } else if saved.client_id.is_empty() || registered_for != oauth::REGISTERED_REDIRECT {
             saved.client_id = oauth::register(&metadata).map_err(|error| error.to_string())?;
             oauth::REGISTERED_REDIRECT.clone_into(&mut saved.client_redirect);
-            self.save(&saved).map_err(|error| error.to_string())?;
+            self.keep_server(&saved)?;
         }
         let way_back = oauth::Return::open().map_err(|error| error.to_string())?;
         let pair = oauth::pkce().map_err(|error| error.to_string())?;
@@ -355,19 +355,25 @@ impl DissolveService {
         let code = way_back.wait(&state, &metadata.issuer, SIGN_IN_WAIT).map_err(|error| error.to_string())?;
         let tokens = oauth::exchange(&metadata, &request, &code, &pair.verifier, unix_now()).map_err(|error| error.to_string())?;
         let me = Api::new(saved.server(), &tokens.access).me().map_err(|error| error.to_string())?;
-        // A new sign-in starts the changes feed again: the old cursor may be another account's.
-        saved.cursor = None;
-        saved.account = Some(Account {
+        let account = Account {
             email: me.email.clone(),
             plan: me.plan.clone(),
             access_token: tokens.access,
             refresh_token: tokens.refresh,
             expires_at: tokens.expires_at,
-        });
+        };
         if let Ok(mut progress) = self.0.progress.lock() {
             progress.me = Some((me, unix_now()));
         }
-        self.save(&saved).map_err(|error| error.to_string())?;
+        // The browser was out for minutes: only what signing in decides is written, over the settings as they are now.
+        self.keep_server(&saved)?;
+        self.change(|now| {
+            now.identities = saved.identities;
+            // A new sign-in starts the changes feed again: the old cursor may be another account's.
+            now.cursor = None;
+            now.account = Some(account);
+        })
+        .map_err(|error| error.to_string())?;
         // Signed in with another client (an unverified registered one, now Buun Mail's own): end the old connection,
         // so dissolve.email's connected apps list Buun Mail once.
         if let (old_client, Some(old_refresh)) = before
@@ -381,6 +387,16 @@ impl DissolveService {
         self.status().map_err(|error| error.to_string())
     }
 
+    /// Keeps which server and client the app signs in with, and nothing else of `chosen`.
+    fn keep_server(&self, chosen: &DissolveSettings) -> Result<(), String> {
+        self.change(|now| {
+            now.server.clone_from(&chosen.server);
+            now.client_id.clone_from(&chosen.client_id);
+            now.client_redirect.clone_from(&chosen.client_redirect);
+        })
+        .map_err(|error| error.to_string())
+    }
+
     /// Signs out: revokes the tokens and forgets them. With `delete_mail`, every message collected from
     /// dissolve.email is deleted here too and the workspace goes; otherwise it stays, readable, until deleted.
     ///
@@ -388,19 +404,22 @@ impl DissolveService {
     ///
     /// [`AppError`] when the settings or the store cannot be written.
     pub fn disconnect(&self, delete_mail: bool) -> Result<DissolveStatusDto, AppError> {
-        let mut saved = self.0.settings.lock()?.clone();
-        saved.cursor = None;
-        if let Some(account) = saved.account.take()
-            && let Ok(metadata) = self.metadata(&saved)
+        let before = self.change(|saved| {
+            let before = saved.clone();
+            saved.cursor = None;
+            saved.account = None;
+            before
+        })?;
+        if let Some(account) = &before.account
+            && let Ok(metadata) = self.metadata(&before)
         {
-            oauth::revoke(&metadata, &saved.client_id, &account.refresh_token);
+            oauth::revoke(&metadata, &before.client_id, &account.refresh_token);
         }
         if delete_mail {
-            let ids: Vec<String> = saved.inboxes.values().flat_map(|known| known.messages.values().cloned()).collect();
+            let ids: Vec<String> = before.inboxes.values().flat_map(|known| known.messages.values().cloned()).collect();
             self.0.mailbox.delete_forever(&ids, &Actor::App)?;
-            saved.inboxes.clear();
+            self.change(|saved| saved.inboxes.clear())?;
         }
-        self.save(&saved)?;
         self.0.progress.lock()?.problem = None;
         self.show_workspace()?;
         self.announce(&[]);
@@ -413,9 +432,7 @@ impl DissolveService {
     ///
     /// [`AppError`] when the settings cannot be written.
     pub fn set_keep_after_expiry(&self, keep: bool) -> Result<DissolveStatusDto, AppError> {
-        let mut saved = self.0.settings.lock()?.clone();
-        saved.keep_after_expiry = keep;
-        self.save(&saved)?;
+        self.change(|saved| saved.keep_after_expiry = keep)?;
         self.status()
     }
 
@@ -444,18 +461,21 @@ impl DissolveService {
         {
             hourly.used = hourly.used.map(|used| used + 1);
         }
-        let mut saved = self.0.settings.lock().map_err(|error| error.to_string())?.clone();
-        remember(&mut saved, &made);
-        if let (Some(known), Some(identity)) = (saved.inboxes.get_mut(&made.id), &made.identity) {
-            known.identity = Some(identity.id.clone());
-        }
-        self.save(&saved).map_err(|error| error.to_string())?;
+        let extensions = self
+            .change(|saved| {
+                remember(saved, &made);
+                let known = saved.inboxes.get_mut(&made.id)?;
+                if let Some(identity) = &made.identity {
+                    known.identity = Some(identity.id.clone());
+                }
+                known.extensions.clone()
+            })
+            .map_err(|error| error.to_string())?;
         self.show_workspace().map_err(|error| error.to_string())?;
         self.announce(&[]);
         if let Some(identity) = &made.identity {
             self.identity_changed(IdentityChange::Saved(record_of(identity, Some(&made.id), Some(&made.expires_at))));
         }
-        let extensions = saved.inboxes.get(&made.id).and_then(|known| known.extensions.clone());
         let inbox = DissolveInboxDto {
             id: made.id,
             address: made.address,
@@ -534,21 +554,21 @@ impl DissolveService {
     ///
     /// [`AppError`] when the settings cannot be written.
     pub fn set_identity_with_new(&self, on: bool) -> Result<DissolveStatusDto, AppError> {
-        let mut saved = self.0.settings.lock()?.clone();
-        saved.identity_with_new = Some(on);
-        self.save(&saved)?;
+        self.change(|saved| saved.identity_with_new = Some(on))?;
         self.status()
     }
 
     /// Remembers which identity an inbox has, or that it has none.
     pub(super) fn note_identity(&self, inbox: &str, identity: Option<String>) -> Result<(), String> {
-        let mut saved = self.0.settings.lock().map_err(|error| error.to_string())?.clone();
-        let Some(known) = saved.inboxes.get_mut(inbox) else { return Ok(()) };
-        if known.identity == identity {
+        if self.0.settings.lock().map_err(|error| error.to_string())?.inboxes.get(inbox).is_none_or(|known| known.identity == identity) {
             return Ok(());
         }
-        known.identity = identity;
-        self.save(&saved).map_err(|error| error.to_string())
+        self.change(|saved| {
+            if let Some(known) = saved.inboxes.get_mut(inbox) {
+                known.identity = identity;
+            }
+        })
+        .map_err(|error| error.to_string())
     }
 
     /// The domains a new inbox can be made on, the default first.
@@ -566,19 +586,21 @@ impl DissolveService {
     ///
     /// dissolve.email's refusal, such as too early or the plan's last extension, in its words.
     pub fn extend_inbox(&self, id: &str) -> Result<DissolveStatusDto, String> {
-        let answer = self.call(|api| api.extend(id));
-        let mut saved = self.0.settings.lock().map_err(|error| error.to_string())?.clone();
-        match answer {
-            Ok(extended) => {
-                if let Some(known) = saved.inboxes.get_mut(id) {
+        let (found, refused) = match self.call(|api| api.extend(id)) {
+            Ok(extended) => (Ok(extended), None),
+            Err(ApiError::Limited { message, meter }) => (Err(meter), Some(message)),
+            Err(other) => return Err(other.to_string()),
+        };
+        self.change(|saved| {
+            let Some(known) = saved.inboxes.get_mut(id) else { return };
+            match found {
+                Ok(extended) => {
                     known.expires_at.clone_from(&extended.expires_at);
                     if let Some(found) = extensions_of(&extended) {
                         known.extensions = Some(found);
                     }
                 }
-            }
-            Err(ApiError::Limited { message, meter }) => {
-                if let Some(known) = saved.inboxes.get_mut(id) {
+                Err(meter) => {
                     let mut found = known.extensions.clone().unwrap_or_default();
                     found.used = meter.used.or(found.used);
                     found.limit = meter.limit.or(found.limit);
@@ -586,13 +608,13 @@ impl DissolveService {
                     found.can_extend = Some(false);
                     known.extensions = Some(found);
                 }
-                self.save(&saved).map_err(|error| error.to_string())?;
-                return Err(message);
             }
-            Err(other) => return Err(other.to_string()),
+        })
+        .map_err(|error| error.to_string())?;
+        match refused {
+            Some(message) => Err(message),
+            None => self.status().map_err(|error| error.to_string()),
         }
-        self.save(&saved).map_err(|error| error.to_string())?;
-        self.status().map_err(|error| error.to_string())
     }
 
     /// Burns an inbox: ends it on dissolve.email and deletes its mail here, whatever the keep setting says.
@@ -602,14 +624,12 @@ impl DissolveService {
     /// Why it failed, in words for a toast.
     pub fn burn_inbox(&self, id: &str) -> Result<DissolveStatusDto, String> {
         self.call(|api| api.delete_inbox(id)).map_err(|error| error.to_string())?;
-        let mut saved = self.0.settings.lock().map_err(|error| error.to_string())?.clone();
-        if let Some(known) = saved.inboxes.remove(id) {
+        if let Some(known) = self.change(|saved| saved.inboxes.remove(id)).map_err(|error| error.to_string())? {
             if known.identity.is_some() {
                 self.identity_changed(IdentityChange::Ended { identity_id: known.identity.clone(), email: known.address.clone() });
             }
             self.0.mailbox.delete_forever(&known.messages.into_values().collect::<Vec<_>>(), &Actor::You).map_err(|error| error.to_string())?;
         }
-        self.save(&saved).map_err(|error| error.to_string())?;
         self.show_workspace().map_err(|error| error.to_string())?;
         self.announce(&[]);
         self.status().map_err(|error| error.to_string())
@@ -638,8 +658,37 @@ impl DissolveService {
         self.refresh_me_when_stale()?;
         let remote = self.call(Api::inboxes).map_err(|error| error.to_string())?;
         let mut saved = self.0.settings.lock().map_err(|error| error.to_string())?.clone();
-        for inbox in &remote {
-            remember(&mut saved, inbox);
+        let before: Vec<String> = saved.inboxes.keys().cloned().collect();
+        let mut arrived: Vec<MessageDto> = Vec::new();
+        let mut taken = 0;
+        let outcome = self.gather(&remote, &mut saved, &mut arrived, &mut taken);
+        // Also after a failure: what was taken in is here, and is announced and remembered. Only what a check finds out
+        // is written: tokens it refreshed, choices made and inboxes made meanwhile stay as they are.
+        self.change(|now| {
+            for (id, known) in std::mem::take(&mut now.inboxes) {
+                if !before.contains(&id) {
+                    saved.inboxes.entry(id).or_insert(known);
+                }
+            }
+            now.inboxes = saved.inboxes;
+            if now.account.is_some() {
+                now.cursor = saved.cursor;
+            }
+        })
+        .map_err(|error| error.to_string())?;
+        self.show_workspace().map_err(|error| error.to_string())?;
+        self.announce(&arrived);
+        if outcome? && taken == 0 {
+            return Err(ApiError::Slow.to_string());
+        }
+        Ok(taken)
+    }
+
+    /// One check's reading: ended inboxes, then new mail from the feed or inbox by inbox. Returns true when
+    /// dissolve.email asked it to slow down.
+    fn gather(&self, remote: &[RemoteInbox], saved: &mut DissolveSettings, arrived: &mut Vec<MessageDto>, taken: &mut usize) -> Result<bool, String> {
+        for inbox in remote {
+            remember(saved, inbox);
         }
         // Inboxes no longer listed have ended: their mail goes, unless the person keeps it.
         let ended: Vec<String> =
@@ -656,10 +705,8 @@ impl DissolveService {
                 self.0.mailbox.delete_forever(&known.messages.into_values().collect::<Vec<_>>(), &Actor::App).map_err(|error| error.to_string())?;
             }
         }
-        let mut arrived: Vec<MessageDto> = Vec::new();
-        let mut taken = 0;
         let feed_on = self.0.progress.lock().map_or(true, |progress| unix_now() >= progress.feed_off_until);
-        let polled: Vec<&RemoteInbox> = if feed_on && self.read_feed(&remote, &mut saved, &mut arrived, &mut taken)? {
+        let polled: Vec<&RemoteInbox> = if feed_on && self.read_feed(remote, saved, arrived, taken)? {
             // The feed brings every new message; only inboxes still owed their sweep are polled one by one.
             let owed: Vec<String> = self.0.progress.lock().map(|progress| progress.sweep.iter().take(POLLS_PER_CHECK).cloned().collect()).unwrap_or_default();
             remote.iter().filter(|inbox| owed.contains(&inbox.id)).collect()
@@ -683,19 +730,13 @@ impl DissolveService {
                 Err(error) => return Err(error.to_string()),
             };
             for message in &messages {
-                taken += self.take_message(&inbox.id, &inbox.address, message, &mut saved, &mut arrived)?;
+                *taken += self.take_message(&inbox.id, &inbox.address, message, saved, arrived)?;
             }
             if let Ok(mut progress) = self.0.progress.lock() {
                 progress.sweep.retain(|id| id != &inbox.id);
             }
         }
-        self.save(&saved).map_err(|error| error.to_string())?;
-        self.show_workspace().map_err(|error| error.to_string())?;
-        self.announce(&arrived);
-        if slowed && taken == 0 {
-            return Err(ApiError::Slow.to_string());
-        }
-        Ok(taken)
+        Ok(slowed)
     }
 
     /// Reads the changes feed from the saved cursor and takes in what it brings. With no cursor, takes the feed's head
@@ -772,10 +813,8 @@ impl DissolveService {
                 arrived.extend(announce);
                 Ok(1)
             }
-            Err(error) => {
-                self.0.mailbox.note_unreadable(&format!("dissolve.email {}", message.id), &error.to_string());
-                Ok(0)
-            }
+            // Not stored: the check stops before the feed's place is saved, so the next one brings this message again.
+            Err(error) => Err(format!("A message could not be saved here and stays at dissolve.email: {error}")),
         }
     }
 
@@ -885,15 +924,16 @@ impl DissolveService {
             return Ok(());
         }
         let Ok(me) = self.call(Api::me) else { return Ok(()) };
-        let mut saved = self.0.settings.lock().map_err(|error| error.to_string())?.clone();
-        if let Some(account) = saved.account.as_mut() {
-            account.plan.clone_from(&me.plan);
-        }
-        // Off a plan with identities, stop asking for them: the approval page would refuse the next sign-in.
-        if me.limits.agent_identities == Some(false) {
-            saved.identities = false;
-        }
-        self.save(&saved).map_err(|error| error.to_string())?;
+        self.change(|saved| {
+            if let Some(account) = saved.account.as_mut() {
+                account.plan.clone_from(&me.plan);
+            }
+            // Off a plan with identities, stop asking for them: the approval page would refuse the next sign-in.
+            if me.limits.agent_identities == Some(false) {
+                saved.identities = false;
+            }
+        })
+        .map_err(|error| error.to_string())?;
         if let Ok(mut progress) = self.0.progress.lock() {
             progress.me = Some((me, unix_now()));
         }
@@ -902,18 +942,26 @@ impl DissolveService {
 
     /// New tokens from the refresh token, saved at once. Returns the new access token.
     fn refresh(&self) -> Result<String, ApiError> {
-        let mut saved = self.0.settings.lock().map_err(|_| ApiError::NotConnected)?.clone();
+        let saved = self.0.settings.lock().map_err(|_| ApiError::NotConnected)?.clone();
         let metadata = self.metadata(&saved).map_err(|error| ApiError::Unreachable(error.to_string()))?;
-        let Some(account) = saved.account.as_mut() else { return Err(ApiError::NotConnected) };
+        let Some(account) = saved.account.as_ref() else { return Err(ApiError::NotConnected) };
         let tokens = oauth::refresh(&metadata, &saved.client_id, &account.refresh_token, unix_now()).map_err(|error| match error {
             OAuthError::Refused(_) => ApiError::Unauthorized,
             other => ApiError::Unreachable(other.to_string()),
         })?;
-        account.access_token.clone_from(&tokens.access);
-        account.refresh_token = tokens.refresh;
-        account.expires_at = tokens.expires_at;
-        self.save(&saved).map_err(|error| ApiError::Unreachable(error.to_string()))?;
-        Ok(tokens.access)
+        let spent = account.refresh_token.clone();
+        let access = tokens.access.clone();
+        // Only the tokens, and only on the sign-in they came from: anything else changed meanwhile stays.
+        let kept = self
+            .change(|now| {
+                let Some(account) = now.account.as_mut().filter(|account| account.refresh_token == spent) else { return false };
+                account.access_token = tokens.access;
+                account.refresh_token = tokens.refresh;
+                account.expires_at = tokens.expires_at;
+                true
+            })
+            .map_err(|error| ApiError::Unreachable(error.to_string()))?;
+        if kept { Ok(access) } else { Err(ApiError::NotConnected) }
     }
 
     fn metadata(&self, saved: &DissolveSettings) -> Result<Metadata, OAuthError> {
@@ -927,10 +975,15 @@ impl DissolveService {
         Ok(found)
     }
 
-    pub(super) fn save(&self, saved: &DissolveSettings) -> Result<(), AppError> {
-        settings::save(&self.0.config_folder, saved)?;
-        *self.0.settings.lock()? = saved.clone();
-        Ok(())
+    /// Changes the settings: read, edited and saved under one lock, so a change made meanwhile elsewhere is never lost.
+    /// Never call anything slow inside `edit`. When the save fails, nothing has changed.
+    pub(super) fn change<T>(&self, edit: impl FnOnce(&mut DissolveSettings) -> T) -> Result<T, AppError> {
+        let mut settings = self.0.settings.lock()?;
+        let mut next = settings.clone();
+        let result = edit(&mut next);
+        settings::save(&self.0.config_folder, &next)?;
+        *settings = next;
+        Ok(result)
     }
 
     /// Shows the workspace with a folder per inbox while connected or holding mail; takes it away otherwise.

@@ -21,6 +21,21 @@ const INTERVAL: Duration = Duration::from_secs(30);
 /// The event a due reminder raises.
 pub const REMINDER_DUE: &str = "reminder-due";
 
+/// Where a scheduled message stands. Only a waiting one is ever sent without being asked for.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ScheduledState {
+    /// It goes at its time, or again after a try that certainly failed.
+    #[default]
+    Waiting,
+    /// It is being sent now.
+    Sending,
+    /// It was handed over and nobody can say whether it went; the person decides.
+    Unknown,
+    /// It went, and no copy could be kept in Sent.
+    SentWithoutCopy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Scheduled {
@@ -33,6 +48,12 @@ struct Scheduled {
     /// After it is sent, remind if nobody answers within this many days.
     #[serde(default)]
     remind_days: Option<u32>,
+    /// Where it stands. An older version's file has none: those all wait.
+    #[serde(default)]
+    state: ScheduledState,
+    /// Its Message-ID, made on the first try and kept for every one after it.
+    #[serde(default)]
+    message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,8 +91,10 @@ pub struct ScheduledDto {
     pub subject: String,
     /// When it goes, RFC 3339.
     pub send_at: String,
-    /// Why the last try failed, if it did.
+    /// Why the last try failed, or why no copy was kept, if so.
     pub problem: Option<String>,
+    /// Where it stands.
+    pub state: ScheduledState,
 }
 
 /// A reminder as the window shows it, and as the due event carries it.
@@ -103,10 +126,10 @@ struct Inner {
 pub struct LaterService(Arc<Inner>);
 
 impl LaterService {
-    /// Loads the schedule and checks it every half minute.
+    /// Loads the schedule and checks it every half minute. `restored` says it just came out of a backup.
     #[must_use]
-    pub fn start(config_folder: PathBuf, mailbox: &Arc<Mailbox>, send: SendService, app: Option<AppHandle>) -> Self {
-        let service = Self::new(config_folder, mailbox, send, app);
+    pub fn start(config_folder: PathBuf, mailbox: &Arc<Mailbox>, send: SendService, app: Option<AppHandle>, restored: bool) -> Self {
+        let service = Self::new(config_folder, mailbox, send, app, restored);
         let looping = service.clone();
         std::thread::spawn(move || {
             loop {
@@ -117,14 +140,27 @@ impl LaterService {
         service
     }
 
-    /// The service without its loop.
-    pub(super) fn new(config_folder: PathBuf, mailbox: &Arc<Mailbox>, send: SendService, app: Option<AppHandle>) -> Self {
-        let saved = std::fs::read_to_string(config_folder.join(FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    /// The service without its loop. `restored` says the schedule just came out of a backup.
+    pub(super) fn new(config_folder: PathBuf, mailbox: &Arc<Mailbox>, send: SendService, app: Option<AppHandle>, restored: bool) -> Self {
+        let mut saved: Saved = std::fs::read_to_string(config_folder.join(FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        // Some may have gone without this file knowing: the app stopped while sending one, or the file came out of a backup
+        // made before its time.
+        let now = unix_now();
+        let mut unsure = false;
+        for item in &mut saved.scheduled {
+            if item.state == ScheduledState::Sending || (restored && item.state == ScheduledState::Waiting && item.send_at <= now) {
+                item.state = ScheduledState::Unknown;
+                unsure = true;
+            }
+        }
+        if unsure {
+            let _ = write_saved(&config_folder, &saved);
+        }
         Self(Arc::new(Inner { config_folder, saved: Mutex::new(saved), send, mailbox: Arc::clone(mailbox), app }))
     }
 
     fn save(&self, saved: &Saved) -> Result<(), AppError> {
-        write_private(&self.0.config_folder.join(FILE), &serde_json::to_string_pretty(saved).unwrap_or_default())
+        write_saved(&self.0.config_folder, saved)
     }
 
     fn change<T>(&self, edit: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
@@ -148,7 +184,15 @@ impl LaterService {
         }
         self.change(|saved| {
             saved.next += 1;
-            saved.scheduled.push(Scheduled { id: format!("later-{}", saved.next), draft, send_at, problem: None, remind_days });
+            saved.scheduled.push(Scheduled {
+                id: format!("later-{}", saved.next),
+                draft,
+                send_at,
+                problem: None,
+                remind_days,
+                state: ScheduledState::Waiting,
+                message_id: None,
+            });
         })?;
         self.scheduled()
     }
@@ -166,35 +210,41 @@ impl LaterService {
             .map(|item| ScheduledDto {
                 id: item.id.clone(),
                 from: item.draft.from.address.clone(),
-                to: item.draft.to.iter().map(|person| person.address.clone()).collect(),
+                to: item.draft.to.iter().chain(&item.draft.cc).chain(&item.draft.bcc).map(|person| person.address.clone()).collect(),
                 subject: item.draft.subject.clone(),
                 send_at: rfc3339(item.send_at),
                 problem: item.problem.clone(),
+                state: item.state,
             })
             .collect();
         list.sort_by(|a, b| a.send_at.cmp(&b.send_at));
         Ok(list)
     }
 
-    /// Cancels a scheduled message.
+    /// Cancels a scheduled message, or clears one that already went or may have.
     ///
     /// # Errors
     ///
-    /// When the schedule cannot be saved.
+    /// When it is being sent at this moment, or the schedule cannot be saved.
     pub fn cancel(&self, id: &str) -> Result<Vec<ScheduledDto>, String> {
-        self.change(|saved| saved.scheduled.retain(|item| item.id != id))?;
+        let kept = self.change(|saved| {
+            saved.scheduled.retain(|item| item.id != id || item.state == ScheduledState::Sending);
+            saved.scheduled.iter().any(|item| item.id == id)
+        })?;
+        if kept {
+            return Err("That message is being sent now.".to_owned());
+        }
         self.scheduled()
     }
 
-    /// Sends a scheduled message now.
+    /// Sends a scheduled message now, one that may have gone before included: asking is the person's decision.
     ///
     /// # Errors
     ///
     /// Why it could not be sent, in words.
     pub fn send_now(&self, id: &str) -> Result<Vec<ScheduledDto>, String> {
-        let item = self.0.saved.lock().map_err(|error| error.to_string())?.scheduled.iter().find(|item| item.id == id).cloned();
-        let Some(item) = item else { return Err("That message is no longer scheduled.".to_owned()) };
-        self.deliver(&item, unix_now())?;
+        let Some((item, message_id)) = self.claim(id, true)? else { return Err("That message is no longer waiting to be sent.".to_owned()) };
+        self.deliver(&item, message_id, unix_now())?;
         self.scheduled()
     }
 
@@ -243,20 +293,65 @@ impl LaterService {
         self.reminders()
     }
 
-    /// Sends one scheduled message, then drops it from the schedule and sets its reminder; on a failure keeps it,
-    /// noting why, to try again on the next check.
-    fn deliver(&self, item: &Scheduled, now: i64) -> Result<(), String> {
-        match self.0.send.send(&item.draft) {
+    /// Marks a message as being sent, on disk, before anything is handed over, and returns it with its Message-ID.
+    /// `None` when it is gone or already being sent, or when it may have gone and nobody `asked` for it again.
+    ///
+    /// # Errors
+    ///
+    /// When the mark cannot be saved: nothing is sent then, since a crash would leave it looking unsent.
+    fn claim(&self, id: &str, asked: bool) -> Result<Option<(Scheduled, String)>, String> {
+        let mut saved = self.0.saved.lock().map_err(|error| error.to_string())?;
+        let Some(item) = saved.scheduled.iter_mut().find(|item| item.id == id) else { return Ok(None) };
+        let ready = match item.state {
+            ScheduledState::Waiting => true,
+            ScheduledState::Unknown => asked,
+            ScheduledState::Sending | ScheduledState::SentWithoutCopy => false,
+        };
+        if !ready {
+            return Ok(None);
+        }
+        let before = item.clone();
+        let message_id = match &item.message_id {
+            Some(known) => known.clone(),
+            None => SendService::new_id(&item.draft).map_err(|failure| failure.message)?,
+        };
+        item.message_id = Some(message_id.clone());
+        item.state = ScheduledState::Sending;
+        item.problem = None;
+        let claimed = item.clone();
+        if let Err(error) = self.save(&saved) {
+            if let Some(item) = saved.scheduled.iter_mut().find(|item| item.id == id) {
+                *item = before;
+            }
+            return Err(error.to_string());
+        }
+        Ok(Some((claimed, message_id)))
+    }
+
+    /// Sends one claimed message. One that went is dropped from the schedule and gets its reminder, or stays as sent
+    /// when its copy could not be kept. One that certainly did not go waits for the next check. One that may have gone
+    /// stops until the person decides.
+    fn deliver(&self, item: &Scheduled, message_id: String, now: i64) -> Result<(), String> {
+        let failure = match self.0.send.send_as(&item.draft, message_id) {
             Ok(sent) => {
+                // In memory it counts as sent even when this save fails; on disk it is still marked as being sent, and
+                // comes back after a restart as one that may have gone.
                 self.change(|saved| {
+                    if let Some(problem) = sent.copy_problem {
+                        if let Some(kept) = saved.scheduled.iter_mut().find(|kept| kept.id == item.id) {
+                            kept.state = ScheduledState::SentWithoutCopy;
+                            kept.problem = Some(problem);
+                        }
+                        return;
+                    }
                     saved.scheduled.retain(|kept| kept.id != item.id);
-                    if let Some(days) = item.remind_days {
+                    if let (Some(days), Some(copy)) = (item.remind_days, &sent.message) {
                         saved.next += 1;
                         saved.reminders.push(Reminder {
                             id: format!("remind-{}", saved.next),
-                            message_id: sent.id.clone(),
-                            subject: sent.subject.clone(),
-                            to: sent.to.clone(),
+                            message_id: copy.id.clone(),
+                            subject: copy.subject.clone(),
+                            to: copy.to.clone(),
                             sent_at: now,
                             due_at: now + i64::from(days.max(1)) * 86_400,
                         });
@@ -265,18 +360,17 @@ impl LaterService {
                 if let Some(app) = &self.0.app {
                     crate::events::mail_changed(app);
                 }
-                Ok(())
+                return Ok(());
             }
-            Err(failure) => {
-                let message = failure.message;
-                let _ = self.change(|saved| {
-                    if let Some(kept) = saved.scheduled.iter_mut().find(|kept| kept.id == item.id) {
-                        kept.problem = Some(message.clone());
-                    }
-                });
-                Err(message)
+            Err(failure) => failure,
+        };
+        let _ = self.change(|saved| {
+            if let Some(kept) = saved.scheduled.iter_mut().find(|kept| kept.id == item.id) {
+                kept.state = if failure.unknown { ScheduledState::Unknown } else { ScheduledState::Waiting };
+                kept.problem = Some(failure.message.clone());
             }
-        }
+        });
+        Err(failure.message)
     }
 
     /// Sends what is due and raises reminders that are due and unanswered; answered ones go quietly.
@@ -284,12 +378,14 @@ impl LaterService {
         let (due, reminders) = {
             let Ok(saved) = self.0.saved.lock() else { return };
             (
-                saved.scheduled.iter().filter(|item| item.send_at <= now).cloned().collect::<Vec<_>>(),
+                saved.scheduled.iter().filter(|item| item.state == ScheduledState::Waiting && item.send_at <= now).cloned().collect::<Vec<_>>(),
                 saved.reminders.iter().filter(|reminder| reminder.due_at <= now).cloned().collect::<Vec<_>>(),
             )
         };
         for item in &due {
-            let _ = self.deliver(item, now);
+            if let Ok(Some((item, message_id))) = self.claim(&item.id, false) {
+                let _ = self.deliver(&item, message_id, now);
+            }
         }
         for reminder in reminders {
             let answered = self.0.mailbox.answered_since(&reminder.message_id, reminder.sent_at).unwrap_or(false);
@@ -302,6 +398,10 @@ impl LaterService {
             }
         }
     }
+}
+
+fn write_saved(config_folder: &std::path::Path, saved: &Saved) -> Result<(), AppError> {
+    write_private(&config_folder.join(FILE), &serde_json::to_string_pretty(saved).unwrap_or_default())
 }
 
 fn reminder_dto(reminder: &Reminder) -> ReminderDto {

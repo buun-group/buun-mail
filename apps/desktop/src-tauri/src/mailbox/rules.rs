@@ -1,11 +1,20 @@
 //! Rules: list, save, delete, and re-run over mail already stored.
 
 use buun_mail_routing::Address;
-use buun_mail_rules::{Facts, Rule, evaluate};
+use buun_mail_rules::{Action, Facts, Rule, evaluate};
 use buun_mail_store::{Placement, Shelf, StoredRule};
 
 use super::{Actor, Mailbox, load_rules, log, unix_now};
 use crate::error::AppError;
+
+/// True when everything a rule does stays inside the mailbox and loses nothing. A new kind of action is refused to
+/// agents until it is named here.
+fn only_files(rule: &Rule) -> bool {
+    rule.actions.iter().all(|action| match action {
+        Action::Tag { .. } | Action::Move { .. } | Action::MarkRead | Action::Quiet => true,
+        Action::Trash | Action::SaveAttachments { .. } | Action::Alert { .. } => false,
+    })
+}
 
 impl Mailbox {
     /// Every rule, in the order they run, including ones turned off.
@@ -19,15 +28,25 @@ impl Mailbox {
 
     /// Adds a rule, or replaces the one with the same id. A rule without an id gets one. Returns the saved rule.
     ///
+    /// An agent reads mail from strangers and may be talked into anything by it, so a rule it saves may only file mail:
+    /// never write to this computer, send anything out or throw mail away, and never take the place of one that does.
+    ///
     /// # Errors
     ///
-    /// [`AppError::Rule`] when the rule does not pass its check, or [`AppError`] when the store fails.
+    /// [`AppError::Rule`] when the rule does not pass its check, [`AppError::NotForAgents`] for an agent's rule that does
+    /// more than file mail, or [`AppError`] when the store fails.
     pub fn save_rule(&self, mut rule: Rule, actor: &Actor) -> Result<Rule, AppError> {
         rule.check()?;
         if rule.id.trim().is_empty() {
             rule.id = format!("rule-{}-{}", unix_now(), self.store.lock()?.rules()?.len() + 1);
         }
         let store = self.store.lock()?;
+        if matches!(actor, Actor::Agent(_)) {
+            let replaced = store.rules()?.into_iter().find(|stored| stored.id == rule.id);
+            if !only_files(&rule) || replaced.is_some_and(|stored| !Rule::from_json(&stored.body).is_ok_and(|kept| only_files(&kept))) {
+                return Err(AppError::NotForAgents);
+            }
+        }
         store.save_rule(&StoredRule { id: rule.id.clone(), body: rule.to_json() })?;
         log(&store, actor, "save_rule", rule.name.clone())?;
         *self.rules.write()? = load_rules(&store)?;

@@ -9,8 +9,9 @@ use buun_mail_routing::Router;
 use buun_mail_store::{Placement, Store};
 use tiny_http::{Header, Response, Server};
 
-use super::collect::collect;
+use super::collect::{Taken, collect};
 use super::gateway::{GatewayClient, GatewayError};
+use crate::dto::MessageDto;
 use crate::mailbox::Mailbox;
 use crate::paths::TEST_ROUTING;
 
@@ -116,6 +117,11 @@ fn fake_gateway(envelope_to: &'static str, kind: Kind) -> FakeGateway {
     FakeGateway { url: format!("http://127.0.0.1:{port}"), requests, acknowledged }
 }
 
+/// What a check that went well brought.
+fn arrived(taken: Taken) -> Result<Vec<MessageDto>, GatewayError> {
+    taken.problem.map_or(Ok(taken.arrived), Err)
+}
+
 const CURRENT: Kind = Kind { collect: true, inline: true };
 
 fn mailbox() -> (tempfile::TempDir, Mailbox) {
@@ -135,13 +141,13 @@ fn collects_in_two_requests_files_by_the_envelope_recipient_and_acknowledges() -
     let gateway = fake_gateway("hello@plotwork.dev", CURRENT);
     let (_folder, mailbox) = mailbox();
     let mut legacy = false;
-    let arrived = collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut legacy)?;
-    assert_eq!(arrived.first().map(|message| message.to.as_str()), Some("hello@plotwork.dev"));
+    let found = arrived(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut legacy))?;
+    assert_eq!(found.first().map(|message| message.to.as_str()), Some("hello@plotwork.dev"));
     assert_eq!(plotwork(&mailbox), 1, "routed by the envelope recipient, not the To header");
     assert_eq!(gateway.acknowledged(), ["mml_1"]);
     assert_eq!(gateway.requests(), ["POST /v1/messages/collect", "POST /v1/messages/collect"], "inline bytes need no fetch");
     assert!(!legacy);
-    assert_eq!(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut legacy)?.len(), 0, "nothing waits after the acknowledgement");
+    assert_eq!(arrived(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut legacy))?.len(), 0, "nothing waits after the acknowledgement");
     Ok(())
 }
 
@@ -149,7 +155,7 @@ fn collects_in_two_requests_files_by_the_envelope_recipient_and_acknowledges() -
 fn fetches_a_message_that_came_without_its_bytes() -> Result<(), GatewayError> {
     let gateway = fake_gateway("hello@plotwork.dev", Kind { collect: true, inline: false });
     let (_folder, mailbox) = mailbox();
-    collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut false)?;
+    arrived(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut false))?;
     assert_eq!(plotwork(&mailbox), 1);
     assert_eq!(gateway.requests(), ["POST /v1/messages/collect", "GET /v1/messages/mml_1/raw", "POST /v1/messages/collect"]);
     Ok(())
@@ -160,7 +166,7 @@ fn falls_back_to_list_fetch_and_acknowledge_on_an_older_gateway_and_remembers() 
     let gateway = fake_gateway("hello@plotwork.dev", Kind { collect: false, inline: false });
     let (_folder, mailbox) = mailbox();
     let mut legacy = false;
-    assert_eq!(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut legacy)?.len(), 1);
+    assert_eq!(arrived(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut legacy))?.len(), 1);
     assert!(legacy, "the 404 is remembered, so the next check goes straight to the older calls");
     assert_eq!(plotwork(&mailbox), 1);
     assert_eq!(gateway.acknowledged(), ["mml_1"]);
@@ -175,7 +181,7 @@ fn falls_back_to_list_fetch_and_acknowledge_on_an_older_gateway_and_remembers() 
 fn says_when_the_token_is_refused() {
     let gateway = fake_gateway("hello@plotwork.dev", CURRENT);
     let (_folder, mailbox) = mailbox();
-    let result = collect(&GatewayClient::new(&gateway.url, "bmg_wrong"), &mailbox, &mut false);
+    let result = arrived(collect(&GatewayClient::new(&gateway.url, "bmg_wrong"), &mailbox, &mut false));
     assert!(matches!(result, Err(GatewayError::Unauthorized)), "{result:?}");
 }
 
@@ -186,8 +192,8 @@ fn says_when_the_token_is_refused() {
 fn live_gateway() -> Result<(), GatewayError> {
     let (Ok(url), Ok(token)) = (std::env::var("BUUN_GATEWAY_URL"), std::env::var("BUUN_GATEWAY_TOKEN")) else { return Ok(()) };
     let (_folder, mailbox) = mailbox();
-    let arrived = collect(&GatewayClient::new(&url, &token), &mailbox, &mut false)?;
-    assert!(!arrived.is_empty(), "send the gateway a message first");
+    let found = arrived(collect(&GatewayClient::new(&url, &token), &mailbox, &mut false))?;
+    assert!(!found.is_empty(), "send the gateway a message first");
     assert!(GatewayClient::new(&url, &token).waiting()?.is_empty(), "everything collected was acknowledged");
     Ok(())
 }
@@ -208,5 +214,114 @@ fn live_gateway_domains() -> Result<(), GatewayError> {
     let owned = client.domains()?;
     let available = client.available()?;
     assert!(!owned.is_empty() || !available.is_empty(), "the gateway reports neither owned nor available domains");
+    Ok(())
+}
+
+/// Serves these messages, as (id, bytes, whether a fetch of it works), until each is acknowledged. Like the gateway, it
+/// offers one again for as long as it is not.
+fn gateway_with(messages: Vec<(&'static str, Vec<u8>, bool)>, inline: bool) -> FakeGateway {
+    let server = Server::http("127.0.0.1:0").unwrap_or_else(|error| unreachable!("fake gateway: {error}"));
+    let port = server.server_addr().to_ip().map_or(0, |address| address.port());
+    let (requests, acknowledged) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::<String>::new())));
+    let (log, seen) = (Arc::clone(&requests), Arc::clone(&acknowledged));
+    thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let path = request.url().to_owned();
+            if let Ok(mut log) = log.lock() {
+                log.push(format!("{} {path}", request.method()));
+            }
+            let Ok(mut done) = seen.lock() else { return };
+            let response = if path == "/v1/messages/collect" || path == "/v1/messages/ack" {
+                done.extend(ids_in(&body, "ack"));
+                done.extend(ids_in(&body, "ids"));
+                let waiting: Vec<serde_json::Value> = messages
+                    .iter()
+                    .filter(|(id, ..)| !done.iter().any(|known| known == id))
+                    .map(|(id, raw, _)| {
+                        let raw = inline.then(|| base64::engine::general_purpose::STANDARD.encode(raw));
+                        serde_json::json!({ "id": id, "envelopeFrom": "", "envelopeTo": "hello@plotwork.dev", "size": 1, "receivedAt": 1_795_081_417_000_i64, "raw": raw })
+                    })
+                    .collect();
+                Response::from_data(serde_json::json!({ "acknowledged": 0, "messages": waiting }).to_string())
+            } else {
+                match messages.iter().find(|(id, _, works)| *works && path == format!("/v1/messages/{id}/raw")) {
+                    Some((_, raw, _)) => Response::from_data(raw.clone()),
+                    None => Response::from_data(r#"{"error":"broken","message":"no"}"#).with_status_code(500),
+                }
+            };
+            let _ = request.respond(response);
+        }
+    });
+    FakeGateway { url: format!("http://127.0.0.1:{port}"), requests, acknowledged }
+}
+
+fn message(number: u32) -> Vec<u8> {
+    format!("From: a{number}@client.example\r\nTo: hello@plotwork.dev\r\nSubject: Message {number}\r\nMessage-ID: <n{number}@client.example>\r\n\r\nHi\r\n")
+        .into_bytes()
+}
+
+#[test]
+fn keeps_a_message_that_cannot_be_read_and_the_ones_around_it() -> Result<(), GatewayError> {
+    let broken = b"\xff\xfe not a message at all".to_vec();
+    let gateway = gateway_with(vec![("mml_1", message(1), true), ("mml_2", broken.clone(), true), ("mml_3", message(3), true)], true);
+    let (folder, mailbox) = mailbox();
+    let found = arrived(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut false))?;
+    assert_eq!(found.len(), 3);
+    let kept = found.iter().find(|message| message.tags == ["unreadable"]).unwrap_or_else(|| unreachable!("{found:?}"));
+    assert_eq!((kept.workspace.as_str(), kept.to.as_str(), kept.unread), ("plotwork", "hello@plotwork.dev", true));
+    let out = folder.path().join("kept.eml");
+    let written = mailbox.export(std::slice::from_ref(&kept.id), crate::mailbox::ExportFormat::Eml, &out);
+    assert!(written.is_ok() && mailbox.open_message(&kept.id).is_ok(), "{written:?}");
+    assert_eq!(std::fs::read(&out).unwrap_or_default(), broken, "as it came");
+    assert_eq!(gateway.acknowledged(), ["mml_1", "mml_2", "mml_3"]);
+    Ok(())
+}
+
+#[test]
+fn never_acknowledges_what_the_disk_refused() {
+    let gateway = gateway_with(vec![("mml_1", message(1), true)], true);
+    let (folder, mailbox) = mailbox();
+    let raw = folder.path().join("store").join("raw");
+    std::fs::write(&raw, b"").unwrap_or_else(|error| unreachable!("block: {error}"));
+    let taken = collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut false);
+    assert!(matches!(&taken.problem, Some(GatewayError::NotTaken { count: 1, .. })), "{taken:?}");
+    assert_eq!((taken.arrived.len(), gateway.acknowledged().len()), (0, 0), "the gateway still has it");
+    assert_eq!(gateway.requests().len(), 1, "and is not asked over and over");
+
+    // Once the disk works again, the same check brings it.
+    std::fs::remove_file(&raw).unwrap_or_else(|error| unreachable!("free: {error}"));
+    let taken = collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut false);
+    assert_eq!((taken.arrived.len(), taken.problem.is_none(), gateway.acknowledged()), (1, true, vec!["mml_1".to_owned()]));
+}
+
+#[test]
+fn a_message_that_cannot_be_fetched_does_not_hold_up_the_rest() {
+    let gateway = gateway_with(vec![("mml_1", message(1), false), ("mml_2", message(2), true)], false);
+    let (_folder, mailbox) = mailbox();
+    let taken = collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut false);
+    assert_eq!(taken.arrived.iter().map(|message| message.subject.as_str()).collect::<Vec<_>>(), ["Message 2"]);
+    assert!(matches!(&taken.problem, Some(GatewayError::NotTaken { count: 1, .. })), "{taken:?}");
+    assert_eq!(gateway.acknowledged(), ["mml_2"]);
+    let fetches = gateway.requests().iter().filter(|line| line.ends_with("mml_1/raw")).count();
+    assert_eq!(fetches, 1, "once a check");
+}
+
+#[test]
+fn believes_only_the_checks_its_own_mail_server_made() -> Result<(), GatewayError> {
+    let with = |checks: &str, number: u32| [checks.as_bytes(), b"\r\n", &message(number)].concat();
+    let ours = "Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=client.example";
+    let forged = "Authentication-Results: mx.elsewhere.example; dmarc=pass header.from=client.example";
+    let below = format!("Authentication-Results: mx.cloudflare.net; dmarc=fail header.from=client.example\r\n{ours}");
+    let gateway = gateway_with(vec![("mml_1", with(ours, 1), true), ("mml_2", with(forged, 2), true), ("mml_3", with(&below, 3), true)], true);
+    let (_folder, mailbox) = mailbox();
+    let found = arrived(collect(&GatewayClient::new(&gateway.url, TOKEN), &mailbox, &mut false))?;
+    let verdicts: Vec<_> = found.iter().map(|message| message.checks.as_ref().map(|checks| checks.verdict)).collect();
+    assert_eq!(verdicts, [Some("verified"), None, Some("failed")]);
+    let shown = |index: usize| {
+        found.get(index).and_then(|message| mailbox.open_message(&message.id).ok()).and_then(|detail| detail.authentication).map(|checks| checks.verdict)
+    };
+    assert_eq!((shown(0), shown(1), shown(2)), (Some("verified"), None, Some("failed")));
     Ok(())
 }

@@ -62,6 +62,9 @@ const MIGRATIONS: &[&str] = &[
         text         TEXT NOT NULL,
         updated_at   INTEGER NOT NULL
     ) STRICT;",
+    // Sender checks kept so far were read from whichever header came first, a sender's own included, and nothing says
+    // which. They are forgotten; mail that arrives from now on keeps only what the receiving server found.
+    "UPDATE messages SET checks = NULL;",
 ];
 
 /// Brings the database up to the latest version, one migration at a time, each in its own transaction.

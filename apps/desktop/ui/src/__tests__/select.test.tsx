@@ -5,7 +5,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { Select } from '../components/Select/Select'
 
 const OPTIONS = [
-  { value: 'buungroup.com', label: 'buungroup.com', hint: 'forward groupbuun@gmail.com' },
+  { value: 'buungroup.com', label: 'buungroup.com', hint: 'forward someone@example.com' },
   { value: 'flung.dev', label: 'flung.dev' },
   { value: 'dissolve.email', label: 'dissolve.email' },
 ]
@@ -35,7 +35,7 @@ describe('Select', () => {
     expect(trigger.textContent).toBe('Choose a domain')
     fireEvent.click(trigger)
     expect(screen.getByRole('listbox')).toBeTruthy()
-    expect(screen.getByText('forward groupbuun@gmail.com')).toBeTruthy()
+    expect(screen.getByText('forward someone@example.com')).toBeTruthy()
     fireEvent.click(screen.getByRole('option', { name: /flung\.dev/ }))
     expect(screen.queryByRole('listbox')).toBeNull()
     expect(trigger.textContent).toBe('flung.dev')

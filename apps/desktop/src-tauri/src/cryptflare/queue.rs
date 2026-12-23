@@ -86,24 +86,26 @@ impl CryptFlareService {
 
     /// A save done: out of the queue, its metadata remembered.
     fn settled(&self, key: &str, save: &Pending) -> Result<(), String> {
-        let mut saved = self.snapshot()?;
-        // Only take it off if no newer save of the same key came in meanwhile.
-        if saved.pending.get(key).is_some_and(|waiting| waiting.value == save.value && waiting.metadata == save.metadata) {
-            saved.pending.remove(key);
-        }
-        saved.written.insert(key.to_owned(), save.metadata.clone());
-        saved.last_saved = Some(rfc3339(unix_now()));
-        self.save(&saved).map_err(|error| error.to_string())
+        self.change(|saved| {
+            // Only take it off if no newer save of the same key came in meanwhile.
+            if saved.pending.get(key).is_some_and(|waiting| waiting.value == save.value && waiting.metadata == save.metadata) {
+                saved.pending.remove(key);
+            }
+            saved.written.insert(key.to_owned(), save.metadata.clone());
+            saved.last_saved = Some(rfc3339(unix_now()));
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn retry_later(&self, key: &str, seconds: i64, problem: Option<String>) -> Result<(), String> {
-        let mut saved = self.snapshot()?;
-        if let Some(waiting) = saved.pending.get_mut(key) {
-            waiting.attempts = waiting.attempts.saturating_add(1);
-            waiting.next_at = unix_now() + seconds;
-            waiting.problem = problem;
-        }
-        self.save(&saved).map_err(|error| error.to_string())
+        self.change(|saved| {
+            if let Some(waiting) = saved.pending.get_mut(key) {
+                waiting.attempts = waiting.attempts.saturating_add(1);
+                waiting.next_at = unix_now() + seconds;
+                waiting.problem = problem;
+            }
+        })
+        .map_err(|error| error.to_string())
     }
 
     /// Runs `call` with a fresh token, refreshing once and trying again when the token is refused.
@@ -128,7 +130,7 @@ impl CryptFlareService {
             return Ok(token);
         }
         let _one_refresh = self.0.refreshing.lock().map_err(|_| CfError::NotConnected)?;
-        let mut saved = self.snapshot().map_err(|_| CfError::NotConnected)?;
+        let saved = self.snapshot().map_err(|_| CfError::NotConnected)?;
         // Refreshed by someone else while this waited: use theirs, never the spent refresh token.
         if let Some(account) = saved.account.as_ref()
             && account.access_token != seen
@@ -136,20 +138,28 @@ impl CryptFlareService {
             return Ok(account.access_token.clone());
         }
         let metadata = self.metadata(&saved).map_err(CfError::Unreachable)?;
-        let Some(account) = saved.account.as_mut() else { return Err(CfError::NotConnected) };
+        let Some(account) = saved.account.as_ref() else { return Err(CfError::NotConnected) };
         let tokens = oauth::refresh(&metadata, &saved.client_id, &account.refresh_token, unix_now()).map_err(|error| match error {
             oauth::OAuthError::Refused(_) => CfError::Unauthorized,
             other => CfError::Unreachable(other.to_string()),
         })?;
-        account.access_token.clone_from(&tokens.access);
-        account.refresh_token = tokens.refresh;
-        account.expires_at = tokens.expires_at;
-        if let Some(scope) = tokens.scope {
-            account.scope = scope;
-        }
-        // Saved before it is used: the old refresh token no longer works.
-        self.save(&saved).map_err(|error| CfError::Unreachable(error.to_string()))?;
-        Ok(tokens.access)
+        // Saved before it is used: the old refresh token no longer works. Only the tokens, and only on the sign-in they
+        // came from: identities queued and settings changed while this waited stay as they are.
+        let spent = account.refresh_token.clone();
+        let access = tokens.access.clone();
+        let kept = self
+            .change(|now| {
+                let Some(account) = now.account.as_mut().filter(|account| account.refresh_token == spent) else { return false };
+                account.access_token = tokens.access;
+                account.refresh_token = tokens.refresh;
+                account.expires_at = tokens.expires_at;
+                if let Some(scope) = tokens.scope {
+                    account.scope = scope;
+                }
+                true
+            })
+            .map_err(|error| CfError::Unreachable(error.to_string()))?;
+        if kept { Ok(access) } else { Err(CfError::NotConnected) }
     }
 }
 

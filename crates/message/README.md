@@ -15,7 +15,10 @@ Code here follows:
 | Path | Purpose |
 |---|---|
 | `src/lib.rs` | The public surface and an example |
-| `src/parse.rs` | `parse` (summary for the list) and `body_text` (text for the reader) |
+| `src/parse.rs` | `parse` (summary for the list), `parse_delivered` (the same with the envelope recipient), `unreadable` (a summary for mail that cannot be read) and `body_text` (text for the reader) |
+| `src/content.rs` | The HTML with its pictures inside, up to 32 MiB, and the attachments |
+| `src/auth.rs` | `authentication`: whether DMARC passed for the shown sender, read only from the header our own receiver wrote |
+| `src/words.rs` | Names and subjects without control, direction or invisible characters |
 | `src/recipient.rs` | Who a message was delivered to when no envelope came with it: Delivered-To, X-Original-To, Envelope-To, then To |
 | `src/mbox.rs` | `is_mbox` and `split_mbox` for `.mbox` exports |
 | `src/id.rs` | `content_id`: SHA-256 of the bytes, so a message is stored once |

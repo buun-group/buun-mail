@@ -7,8 +7,10 @@ import { useUpdateCheck } from '../hooks/useUpdateCheck'
 
 const newer: UpdateInfo = { current: '0.4.0', latest: '0.5.0', newer: true, beta: false, url: 'https://github.com/buun-group/buun-mail/releases/tag/v0.5.0', asset: 'Buun.Mail_0.5.0_amd64.deb', inPlace: false }
 const check = vi.fn<(early: boolean) => Promise<UpdateInfo>>()
+const install = vi.fn<(version: string) => Promise<{ restarting: boolean }>>()
+const openPage = vi.fn<(url: string) => Promise<void>>()
 
-vi.mock('../api/client', () => ({ checkForUpdate: (early: boolean) => check(early), installUpdate: () => Promise.resolve({ path: '/tmp/x', opens: true }) }))
+vi.mock('../api/client', () => ({ checkForUpdate: (early: boolean) => check(early), installUpdate: (version: string) => install(version), openExternal: (url: string) => openPage(url) }))
 vi.mock('../lib/feedback', () => ({ toast: () => 0 }))
 
 beforeEach(() => {
@@ -16,6 +18,9 @@ beforeEach(() => {
   vi.useFakeTimers()
   check.mockReset()
   check.mockResolvedValue(newer)
+  install.mockReset()
+  openPage.mockReset()
+  openPage.mockResolvedValue(undefined)
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -75,5 +80,30 @@ describe('the update check', () => {
       await Promise.resolve()
     })
     expect(check).toHaveBeenCalledWith(true)
+  })
+
+  it('opens the release page, and installs nothing, without a signed update for this copy', async () => {
+    const { result } = renderHook(() => useUpdateCheck(false, 'stable'))
+    const run = async (): Promise<void> => {
+      await act(async () => {
+        await result.current.checkNow()
+      })
+      await act(async () => {
+        await result.current.install()
+      })
+    }
+    await run()
+    expect(install).not.toHaveBeenCalled()
+    expect(openPage).toHaveBeenCalledWith(newer.url)
+
+    // A copy that can replace itself asks for the signed update; when there is none it gets the page too.
+    check.mockResolvedValue({ ...newer, inPlace: true })
+    install.mockResolvedValue({ restarting: false })
+    await run()
+    expect(install).toHaveBeenCalledWith('0.5.0')
+    expect(openPage).toHaveBeenCalledTimes(2)
+    install.mockResolvedValue({ restarting: true })
+    await run()
+    expect(openPage).toHaveBeenCalledTimes(2)
   })
 })

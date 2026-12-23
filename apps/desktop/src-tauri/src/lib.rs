@@ -11,10 +11,11 @@
 //! - `writing`: templates, and each workspace's signature and address for new mail
 //! - `backup`: the whole mailbox and settings in one passphrase-sealed file, and restoring one
 //! - `vault`: secrets sealed at rest under this install's key, and the code asked before showing one
-//! - `updates`: whether a newer release (or, for early releases, a beta) is out, and fetching its installer
+//! - `updates`: whether a newer release (or, for early releases, a beta) is out
 //! - `dissolve`: dissolve.email's disposable inboxes as a workspace, after signing in with OAuth
 //! - `ingest`: parse, route and store one message; every mail source goes through it
 //! - `mailbox`: what the UI and agents read and change, on top of the store
+//! - `one_click`: leaving a mailing list with one POST to an address a message names
 //! - `commands`: the thin Tauri commands
 //! - `events`: what the Rust side tells the UI unasked, such as new mail
 //! - `dto`: the shapes sent to the UI
@@ -34,6 +35,7 @@ mod ingest;
 mod later;
 mod mailbox;
 mod oauth;
+mod one_click;
 mod paths;
 mod send;
 mod sync;
@@ -231,12 +233,15 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::resolve(app.handle())?;
     // A restore staged last time goes in before anything opens the folders it replaces.
     let backup_paths = backup::BackupPaths { config: paths.config.clone(), store: paths.store.clone() };
-    backup::apply_pending(&backup_paths, mailbox::unix_now())?;
+    let restored = backup::apply_pending(&backup_paths, mailbox::unix_now())?;
     app.manage(backup_paths);
     // Before anything reads a settings file: the install's key, and any plain secret an older version left, sealed.
     vault::open(&paths.config)?;
     app.manage(vault::reveal::RevealLock::open(&paths.config));
     let mailbox = Arc::new(Mailbox::open(&paths)?);
+    // Attachments opened last time are done with, those an earlier version left in the system's temporary folder too.
+    mailbox.clear_opened();
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("buun-mail-attachments"));
     // Mail in the trash longer than thirty days goes for good. A failure here never stops the app opening.
     let _ = mailbox.empty_trash(true, &mailbox::Actor::App);
     catch_up(Arc::clone(&mailbox), app.handle().clone());
@@ -245,7 +250,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     wake_snoozed(Arc::clone(&mailbox), app.handle().clone());
     let send = send::SendService::open(paths.config.clone(), Arc::clone(&mailbox));
     app.manage(alerts::AlertService::start(paths.config.clone(), &mailbox, send.clone()));
-    app.manage(later::LaterService::start(paths.config.clone(), &mailbox, send.clone(), Some(app.handle().clone())));
+    app.manage(later::LaterService::start(paths.config.clone(), &mailbox, send.clone(), Some(app.handle().clone()), restored));
     app.manage(send);
     app.manage(imap::ImapService::start(paths.config.clone(), Arc::clone(&mailbox), Some(app.handle().clone())));
     let dissolve = dissolve::DissolveService::start(paths.config.clone(), Arc::clone(&mailbox), Some(app.handle().clone()));

@@ -1,5 +1,5 @@
 //! Whether a message really comes from its sender's domain, as the receiving mail server checked it: SPF, DKIM and
-//! DMARC from the topmost `Authentication-Results` header (or, failing that, the first ARC one).
+//! DMARC from the `Authentication-Results` header our own receiver put on top, never from one the sender wrote.
 
 /// One check's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +28,9 @@ pub struct Authentication {
 /// The overall reading of an [`Authentication`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// DMARC passed, or both SPF and DKIM did.
+    /// DMARC passed for the domain shown as the sender.
     Verified,
-    /// DMARC failed, or both SPF and DKIM did.
+    /// DMARC failed for it.
     Failed,
     /// Not enough to say either way.
     Unclear,
@@ -85,33 +85,39 @@ impl Authentication {
         found
     }
 
-    /// The overall reading.
+    /// The overall reading, by DMARC alone: SPF and DKIM can both pass for a domain that is not the one shown.
     #[must_use]
     pub fn verdict(&self) -> Verdict {
-        match (self.dmarc, self.spf, self.dkim) {
-            (Some(Check::Pass), _, _) | (_, Some(Check::Pass), Some(Check::Pass)) => Verdict::Verified,
-            (Some(Check::Fail), _, _) | (_, Some(Check::Fail), Some(Check::Fail)) => Verdict::Failed,
+        match self.dmarc {
+            Some(Check::Pass) => Verdict::Verified,
+            Some(Check::Fail) => Verdict::Failed,
             _ => Verdict::Unclear,
         }
     }
 }
 
-/// The checks the receiving server recorded, or `None` when the message carries none.
+/// The checks our own receiver recorded, or `None` when they cannot be told from what a sender wrote.
+///
+/// `receiver` is the name the server that took the message in signs its results with. That server puts its header above
+/// everything the message arrived with, so only the first `Authentication-Results` header is read, and only when it
+/// carries that name: a sender can write any header, that one included, but never above the receiver's. ARC results
+/// are never read, since anyone may write them. DMARC counts only for the one address the message shows as its From:
+/// with several, or a result for another domain, it says nothing.
 #[must_use]
-pub fn authentication(raw: &[u8]) -> Option<Authentication> {
-    let headers = header_block(raw);
-    let value = first_header(&headers, "authentication-results").or_else(|| first_header(&headers, "arc-authentication-results"))?;
-    let mut fields = value.split(';').peekable();
-    // ARC results start with their instance (`i=1`); the checking server's name comes next.
-    if fields.peek().is_some_and(|first| first.trim().starts_with("i=")) {
-        fields.next();
+pub fn authentication(raw: &[u8], receiver: &str) -> Option<Authentication> {
+    let value = first_header(&header_block(raw), "authentication-results")?;
+    let value = without_comments(&value);
+    let mut fields = split_outside_quotes(&value, ';').into_iter();
+    let by = fields.next()?.split_whitespace().next()?.trim_matches('"').to_ascii_lowercase();
+    if by != receiver.to_ascii_lowercase() {
+        return None;
     }
-    let by = fields.next().and_then(|first| first.split_whitespace().next()).map(str::to_owned);
-    let mut found = Authentication { by, spf: None, dkim: None, dmarc: None };
+    let shown = shown_domain(raw);
+    let mut found = Authentication { by: Some(by), spf: None, dkim: None, dmarc: None };
     for field in fields {
-        let Some((method, rest)) = field.trim().split_once('=') else { continue };
-        let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-        let check = match result.as_str() {
+        let words: Vec<&str> = split_outside_quotes(field, ' ').into_iter().map(str::trim).filter(|word| !word.is_empty()).collect();
+        let Some((method, result)) = words.first().and_then(|first| first.split_once('=')) else { continue };
+        let check = match result.to_ascii_lowercase().as_str() {
             "pass" => Check::Pass,
             "fail" | "hardfail" => Check::Fail,
             _ => Check::Other,
@@ -119,15 +125,76 @@ pub fn authentication(raw: &[u8]) -> Option<Authentication> {
         let slot = match method.trim().to_ascii_lowercase().as_str() {
             "spf" => &mut found.spf,
             "dkim" => &mut found.dkim,
-            "dmarc" => &mut found.dmarc,
+            "dmarc" => {
+                let judged = words.iter().find_map(|word| word.to_ascii_lowercase().strip_prefix("header.from=").map(|from| from.trim_matches('"').to_owned()));
+                let Some(shown) = &shown else { continue };
+                if judged.is_some_and(|judged| judged != *shown) {
+                    continue;
+                }
+                &mut found.dmarc
+            }
             _ => continue,
         };
         // A pass from any signature counts for DKIM; otherwise the first result stands.
-        if slot.is_none() || check == Check::Pass {
+        if slot.is_none() || (method.trim().eq_ignore_ascii_case("dkim") && check == Check::Pass) {
             *slot = Some(check);
         }
     }
     Some(found)
+}
+
+/// The domain of the one address in the message's one From header; `None` when there are several or none.
+fn shown_domain(raw: &[u8]) -> Option<String> {
+    let message = mail_parser::MessageParser::default().parse(raw)?;
+    if header_block(raw).iter().filter(|line| line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("from"))).count() != 1 {
+        return None;
+    }
+    let mut people = message.from()?.mailboxes();
+    let address = people.next()?.address()?.trim().to_lowercase();
+    if people.next().is_some() {
+        return None;
+    }
+    address.rsplit_once('@').map(|(_, domain)| domain.to_owned())
+}
+
+/// `text` without its comments, which may hold anything, results that look real included. Quoted words stay.
+fn without_comments(text: &str) -> String {
+    let (mut out, mut depth, mut quoted, mut escaped) = (String::with_capacity(text.len()), 0_usize, false, false);
+    for letter in text.chars() {
+        let literal = escaped;
+        escaped = letter == '\\' && !literal && (quoted || depth > 0);
+        match letter {
+            '"' if depth == 0 && !literal => quoted = !quoted,
+            '(' if !quoted && !literal => {
+                depth += 1;
+                continue;
+            }
+            ')' if depth > 0 && !literal => {
+                depth -= 1;
+                out.push(' ');
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            out.push(letter);
+        }
+    }
+    out
+}
+
+/// `text` cut at each `mark` that is not inside quotes.
+fn split_outside_quotes(text: &str, mark: char) -> Vec<&str> {
+    let (mut quoted, mut escaped) = (false, false);
+    text.split(|letter: char| {
+        let literal = escaped;
+        escaped = letter == '\\' && quoted && !literal;
+        if letter == '"' && !literal {
+            quoted = !quoted;
+        }
+        letter == mark && !quoted
+    })
+    .collect()
 }
 
 /// The header block, unfolded: each header on one line.
@@ -160,23 +227,62 @@ pub(crate) fn first_header(lines: &[String], name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    const RECEIVER: &str = "mx.cloudflare.net";
+
+    fn verdict(raw: &str) -> Option<Verdict> {
+        authentication(raw.as_bytes(), RECEIVER).map(|found| found.verdict())
+    }
+
+    fn stripe(results: &str) -> String {
+        format!("Received: from a by b\r\nAuthentication-Results: {results}\r\nFrom: Stripe <a@stripe.com>\r\n\r\nhi")
+    }
+
     #[test]
-    fn reads_the_topmost_results_with_a_verdict() {
+    fn reads_the_receivers_own_results_from_the_top() {
         let raw = b"Authentication-Results: mx.cloudflare.net;\r\n dkim=pass header.d=stripe.com header.s=s1;\r\n spf=pass smtp.mailfrom=stripe.com;\r\n dmarc=pass header.from=stripe.com\r\nAuthentication-Results: forged.example; dmarc=fail\r\nFrom: a@stripe.com\r\n\r\nhi";
-        let found = authentication(raw).unwrap_or(Authentication { by: None, spf: None, dkim: None, dmarc: None });
-        assert_eq!(found.by.as_deref(), Some("mx.cloudflare.net"));
+        let found = authentication(raw, RECEIVER).unwrap_or(Authentication { by: None, spf: None, dkim: None, dmarc: None });
+        assert_eq!(found.by.as_deref(), Some(RECEIVER));
         assert_eq!((found.spf, found.dkim, found.dmarc), (Some(Check::Pass), Some(Check::Pass), Some(Check::Pass)));
         assert_eq!(found.verdict(), Verdict::Verified);
+        assert_eq!(verdict(&stripe("mx.cloudflare.net; dmarc=pass")), Some(Verdict::Verified), "the domain may be left out");
+    }
+
+    #[test]
+    fn never_reads_results_a_sender_could_have_written() {
+        assert_eq!(verdict(&stripe("mx.google.com; dmarc=pass header.from=stripe.com")), None, "another server's name");
+        assert_eq!(
+            verdict("Authentication-Results: other.example; spf=none\r\nAuthentication-Results: mx.cloudflare.net; dmarc=pass\r\nFrom: a@stripe.com\r\n\r\nhi"),
+            None,
+            "below the first"
+        );
+        assert_eq!(verdict("ARC-Authentication-Results: i=1; mx.cloudflare.net; dmarc=pass\r\nFrom: a@stripe.com\r\n\r\nhi"), None, "ARC");
+        assert_eq!(verdict("From: a@stripe.com\r\n\r\nAuthentication-Results: mx.cloudflare.net; dmarc=pass"), None, "in the body");
+    }
+
+    #[test]
+    fn counts_dmarc_only_for_the_one_domain_shown() {
+        assert_eq!(verdict(&stripe("mx.cloudflare.net; spf=pass; dkim=pass header.d=evil.example")), Some(Verdict::Unclear), "SPF and DKIM of another domain");
+        assert_eq!(verdict(&stripe("mx.cloudflare.net; dmarc=pass header.from=evil.example")), Some(Verdict::Unclear));
+        assert_eq!(verdict("Authentication-Results: mx.cloudflare.net; dmarc=pass\r\nFrom: a@stripe.com, b@evil.example\r\n\r\nhi"), Some(Verdict::Unclear));
+        assert_eq!(
+            verdict("Authentication-Results: mx.cloudflare.net; dmarc=pass\r\nFrom: a@evil.example\r\nFrom: a@stripe.com\r\n\r\nhi"),
+            Some(Verdict::Unclear)
+        );
+    }
+
+    #[test]
+    fn is_not_fooled_by_quotes_and_comments() {
+        assert_eq!(
+            verdict(&stripe("mx.cloudflare.net; spf=pass smtp.mailfrom=\"x; dmarc=pass y\"@evil.example; dmarc=fail header.from=stripe.com")),
+            Some(Verdict::Failed)
+        );
+        assert_eq!(verdict(&stripe("mx.cloudflare.net; spf=none (said; dmarc=pass); dmarc=fail header.from=stripe.com")), Some(Verdict::Failed));
+        assert_eq!(verdict(&stripe("mx.cloudflare.net; dmarc=fail header.from=stripe.com; dmarc=pass header.from=stripe.com")), Some(Verdict::Failed));
     }
 
     #[test]
     fn keeps_a_summary_that_reads_back_the_same() {
-        let found = authentication(b"Authentication-Results: mx.example; spf=pass; dkim=fail; dmarc=pass\r\n\r\nx").unwrap_or(Authentication {
-            by: None,
-            spf: None,
-            dkim: None,
-            dmarc: None,
-        });
+        let found = Authentication { by: Some("mx.example".to_owned()), spf: Some(Check::Pass), dkim: Some(Check::Fail), dmarc: Some(Check::Pass) };
         assert_eq!(found.summary(), "spf=pass dkim=fail dmarc=pass by=mx.example");
         assert_eq!(Authentication::from_summary(&found.summary()), found);
         assert_eq!(Authentication::from_summary("spf=other junk"), Authentication { by: None, spf: Some(Check::Other), dkim: None, dmarc: None });
@@ -184,11 +290,8 @@ mod tests {
 
     #[test]
     fn tells_a_failure_and_an_unclear_result() {
-        let failed = authentication(b"Authentication-Results: mx.example; spf=softfail; dkim=none; dmarc=fail\r\n\r\nx");
-        assert_eq!(failed.map(|found| found.verdict()), Some(Verdict::Failed));
-        let unclear = authentication(b"ARC-Authentication-Results: i=1; mx.example; spf=neutral; dkim=none\r\n\r\nx");
-        assert_eq!(unclear.as_ref().map(Authentication::verdict), Some(Verdict::Unclear));
-        assert_eq!(unclear.and_then(|found| found.by), Some("mx.example".to_owned()));
-        assert!(authentication(b"From: a@b.com\r\n\r\nno results").is_none());
+        assert_eq!(verdict(&stripe("mx.cloudflare.net; spf=softfail; dkim=none; dmarc=fail")), Some(Verdict::Failed));
+        assert_eq!(verdict(&stripe("mx.cloudflare.net; spf=neutral; dkim=none; dmarc=none")), Some(Verdict::Unclear));
+        assert_eq!(verdict("From: a@b.com\r\n\r\nno results"), None);
     }
 }

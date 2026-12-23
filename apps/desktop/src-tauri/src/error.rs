@@ -29,6 +29,11 @@ pub enum AppError {
     /// A message could not be read as mail.
     #[error("{0}")]
     Unreadable(String),
+    /// An agent asked for a rule that does more than file mail, or to replace one that does.
+    #[error(
+        "an agent's rule may only tag, move, mark read or keep quiet, and may not replace one that does more; ask the person to make this one in Buun Mail"
+    )]
+    NotForAgents,
     /// A lock was poisoned by a panic elsewhere; restarting the app clears it.
     #[error("the mailbox is unavailable after an earlier failure; restart Buun Mail")]
     Poisoned,

@@ -34,10 +34,10 @@ const requireRelay = createMiddleware<{ Variables: RelayVariables }>(async (c, n
  *              relay's mailbox owns, then stored and announced like mail from the catch-all.
  * @tags Relay
  * @auth Bearer
- * @param {string} X-Envelope-From.header.required - The envelope sender.
+ * @param {string} X-Envelope-From.header - The envelope sender. Empty, or `<>`, for a bounce, which has none.
  * @param {string} X-Envelope-To.header.required - The exact address the message was delivered to.
  * @returns {RelayAccepted} 202 - The message was stored.
- * @returns {ErrorResponseSchema} 400 - The envelope headers are missing or not addresses.
+ * @returns {ErrorResponseSchema} 400 - The recipient is missing, or an envelope header is not an address.
  * @returns {ErrorResponseSchema} 401 - No valid relay key.
  * @returns {ErrorResponseSchema} 403 - The relay's mailbox does not own that domain.
  * @returns {ErrorResponseSchema} 413 - The message is too large.
@@ -47,12 +47,12 @@ const relayMessageRoute = createRoute({
   path: '/relay/messages',
   middleware: [requireRelay] as const,
   request: {
-    headers: z.object({ 'x-envelope-from': z.string().optional(), 'x-envelope-to': z.string().optional() }),
+    headers: z.object({ 'x-envelope-from': z.string().optional().openapi({ description: 'The envelope sender; empty for a bounce, which has none' }), 'x-envelope-to': z.string().optional() }),
     body: { content: { 'message/rfc822': { schema: z.string().openapi({ format: 'binary' }) } }, required: true },
   },
   responses: {
     202: { content: { 'application/json': { schema: z.object({ id: z.string() }).openapi('RelayAccepted') } }, description: 'The message was stored' },
-    400: errorResponse('The envelope headers are missing or not addresses'),
+    400: errorResponse('The recipient is missing, or an envelope header is not an address'),
     401: errorResponse('No valid relay key'),
     403: errorResponse("The relay's mailbox does not own that domain"),
     413: errorResponse('The message is too large'),
@@ -63,9 +63,11 @@ const relayMessageRoute = createRoute({
 
 /** Mail handed over by a relay in another Cloudflare account. */
 export const relay = router<{ Variables: RelayVariables }>().openapi(relayMessageRoute, async (c) => {
-  const from = c.req.header('X-Envelope-From')?.trim() ?? ''
+  // A bounce or an automatic reply has no sender (RFC 5321, 4.5.5), so that it can never be answered in a loop.
+  const sender = c.req.header('X-Envelope-From')?.trim() ?? ''
+  const from = sender === '<>' ? '' : sender
   const to = c.req.header('X-Envelope-To')?.trim() ?? ''
-  if (!ADDRESS.test(from) || !ADDRESS.test(to)) throw new ApiError(400, ERROR_CODES.validationFailed, REFUSALS.relayEnvelope)
+  if ((from !== '' && !ADDRESS.test(from)) || !ADDRESS.test(to)) throw new ApiError(400, ERROR_CODES.validationFailed, REFUSALS.relayEnvelope)
   const runtime = c.get('runtime')
   const owner = c.get('relay').mailboxId
   if (!(await mailboxOwnsAddress(runtime, owner, to))) throw new ApiError(403, ERROR_CODES.permissionDenied, REFUSALS.relayDomain)

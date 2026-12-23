@@ -81,26 +81,27 @@ impl DissolveService {
     /// Deletes on dissolve.email the messages deleted for good here. The link is dropped first, so a message the server
     /// refuses to delete (an inbox a team shares, not owned) is not taken in again here.
     pub fn forget_deleted(&self, ids: &[String]) {
-        let Ok(mut saved) = self.0.settings.lock().map(|saved| saved.clone()) else { return };
-        if saved.account.is_none() {
+        let ours = |saved: &DissolveSettings| saved.account.is_some() && ids.iter().any(|id| remote_of(saved, id).is_some());
+        if !self.0.settings.lock().is_ok_and(|saved| ours(&saved)) {
             return;
         }
-        let mut remote: Vec<(String, String)> = Vec::new();
-        for (inbox, known) in &mut saved.inboxes {
-            known.messages.retain(|message, stored| {
-                let deleted = ids.contains(stored);
-                if deleted {
-                    remote.push((inbox.clone(), message.clone()));
-                }
-                !deleted
-            });
-        }
-        if remote.is_empty() || self.save(&saved).is_err() {
-            return;
-        }
+        let dropped = self.change(|saved| {
+            let mut remote: Vec<(String, String)> = Vec::new();
+            for (inbox, known) in &mut saved.inboxes {
+                known.messages.retain(|message, stored| {
+                    let deleted = ids.contains(stored);
+                    if deleted {
+                        remote.push((inbox.clone(), message.clone()));
+                    }
+                    !deleted
+                });
+            }
+            remote
+        });
+        let Ok(remote) = dropped else { return };
         for (inbox, message) in remote {
             if let Err(error) = self.call(|api| api.delete_message(&inbox, &message)) {
-                self.0.mailbox.note_unreadable(&format!("dissolve.email {message}"), &format!("not deleted there: {error}"));
+                self.0.mailbox.note_source_problem(&format!("dissolve.email {message}"), &format!("not deleted there: {error}"));
             }
         }
     }

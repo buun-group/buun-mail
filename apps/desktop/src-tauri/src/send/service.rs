@@ -100,25 +100,43 @@ pub struct ContactInput {
     pub address: String,
 }
 
-/// Why a send failed, and whether trying again later may work (offline, Resend busy) or not (a refusal).
+/// A message that went out. It is never sent again, whatever became of the copy kept here.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SentDto {
+    /// The copy kept in Sent, when it could be saved.
+    pub message: Option<MessageDto>,
+    /// Why the copy could not be saved, in words.
+    pub copy_problem: Option<String>,
+}
+
+/// Why a send failed, and what may be done about it: tried again later (offline, the service busy), looked at by the
+/// person because it may have gone (`unknown`), or neither (a refusal).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SendFailure {
     /// True when the same message may go through later unchanged.
     pub retry: bool,
+    /// True when the message may have gone out: it was handed over and no answer came back. Never retried by itself.
+    pub unknown: bool,
     /// What went wrong, in words.
     pub message: String,
 }
 
 impl SendFailure {
     fn refused(message: impl Into<String>) -> Self {
-        Self { retry: false, message: message.into() }
+        Self { retry: false, unknown: false, message: message.into() }
+    }
+
+    /// The send stopped part way and nobody can say whether the message went.
+    pub(crate) fn unknown(message: impl Into<String>) -> Self {
+        Self { retry: false, unknown: true, message: message.into() }
     }
 }
 
 impl From<ResendError> for SendFailure {
     fn from(error: ResendError) -> Self {
-        Self { retry: matches!(error, ResendError::Retry(_)), message: error.to_string() }
+        Self { retry: matches!(error, ResendError::Retry(_)), unknown: matches!(error, ResendError::Unknown(_)), message: error.to_string() }
     }
 }
 
@@ -297,12 +315,39 @@ impl SendService {
         Ok(senders.iter().map(dto).collect())
     }
 
-    /// Sends a draft through the sender that covers its From domain, then keeps a copy in Sent and returns it.
+    /// A new Message-ID for a draft. One kept with the draft before it is sent makes a second try recognisable as the
+    /// same message, to Resend and to whoever receives it.
     ///
     /// # Errors
     ///
-    /// [`SendFailure`]: no sender covers the domain, no recipient, or Resend refused or could not be reached.
-    pub fn send(&self, draft: &DraftDto) -> Result<MessageDto, SendFailure> {
+    /// [`SendFailure`] when the system has no randomness.
+    pub fn new_id(draft: &DraftDto) -> Result<String, SendFailure> {
+        let mut unique = [0_u8; 12];
+        getrandom::fill(&mut unique).map_err(|error| SendFailure::refused(error.to_string()))?;
+        let unique: String = unique.iter().fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+        Ok(new_message_id(&draft.from.address.trim().to_lowercase(), &unique))
+    }
+
+    /// Sends a draft through the sender that covers its From domain, then keeps a copy in Sent.
+    ///
+    /// # Errors
+    ///
+    /// [`SendFailure`]: no sender covers the domain, no recipient, or the service refused, could not be reached or did
+    /// not say. A copy that could not be saved is not a failure: see [`SentDto::copy_problem`].
+    pub fn send(&self, draft: &DraftDto) -> Result<SentDto, SendFailure> {
+        self.send_as(draft, Self::new_id(draft)?)
+    }
+
+    /// As [`SendService::send`], under a Message-ID made before with [`SendService::new_id`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`SendService::send`].
+    pub fn send_as(&self, draft: &DraftDto, message_id: String) -> Result<SentDto, SendFailure> {
         let from = draft.from.address.trim().to_lowercase();
         let domain = from.rsplit_once('@').map(|(_, domain)| domain.to_owned()).ok_or_else(|| SendFailure::refused(format!("{from} is not an address")))?;
         let sender = self
@@ -320,13 +365,6 @@ impl SendService {
         }
         let answered = draft.reply_to_message.as_deref().map(|id| self.0.mailbox.thread_of(id)).transpose()?.unwrap_or_default();
         let now = unix_now();
-        let mut unique = [0_u8; 12];
-        getrandom::fill(&mut unique).map_err(|error| SendFailure::refused(error.to_string()))?;
-        let unique: String = unique.iter().fold(String::new(), |mut hex, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        });
         let attachments = self.read_files(&draft.attachments)?;
         let outgoing = Outgoing {
             from: Contact { name: draft.from.name.clone().filter(|name| !name.trim().is_empty()), address: from.clone() },
@@ -338,7 +376,7 @@ impl SendService {
             text: draft.text.clone(),
             in_reply_to: answered.message_id.clone(),
             references: reply_references(&answered),
-            message_id: new_message_id(&from, &unique),
+            message_id,
             date: now,
             attachments,
         };
@@ -378,7 +416,12 @@ impl SendService {
                 ResendClient::new(&self.0.api, &sender.api_key).send(&email, &outgoing.message_id)?;
             }
         }
-        Ok(self.0.mailbox.keep_sent(&build(&outgoing), &from)?)
+        // The message is out from here on: nothing below may turn that into a failure somebody would retry.
+        let first = outgoing.to.iter().chain(&outgoing.cc).chain(&outgoing.bcc).next().map(|person| person.address.clone()).unwrap_or_default();
+        Ok(match self.0.mailbox.keep_sent(&build(&outgoing), &from, &first) {
+            Ok(message) => SentDto { message: Some(message), copy_problem: None },
+            Err(error) => SentDto { message: None, copy_problem: Some(error.to_string()) },
+        })
     }
 
     /// Reads each file to send, from this computer or from a stored message, keeping the total within what Resend takes.
@@ -517,7 +560,9 @@ mod tests {
             reply_to_message: Some(taken),
             attachments: vec![FileInput { name: "notes.txt".to_owned(), path: Some(notes.display().to_string()), from_message: None }],
         };
-        let delivered = service.send(&draft).unwrap_or_else(|failure| unreachable!("send: {}", failure.message));
+        let sent = service.send(&draft).unwrap_or_else(|failure| unreachable!("send: {}", failure.message));
+        assert_eq!(sent.copy_problem, None);
+        let Some(delivered) = sent.message else { unreachable!("no copy kept") };
         assert_eq!((delivered.workspace.as_str(), delivered.folder.as_deref(), delivered.unread), ("flung", Some("Sent"), false));
         let kept = mailbox.messages(&Placement { workspace: "flung".to_owned(), folder: Some("Sent".to_owned()) }).unwrap_or_default();
         assert_eq!(kept.len(), 1);
@@ -533,7 +578,17 @@ mod tests {
         assert_eq!(mailbox.search_all("please quot").unwrap_or_default().len(), 1);
         assert_eq!(mailbox.search_all("quote").unwrap_or_default().len(), 2);
 
-        let refused = service.send(&DraftDto { from: contact("hi@new.dev"), ..draft });
-        assert!(matches!(refused, Err(SendFailure { retry: false, .. })));
+        let refused = service.send(&DraftDto { from: contact("hi@new.dev"), ..draft.clone() });
+        assert!(matches!(refused, Err(SendFailure { retry: false, unknown: false, .. })));
+
+        let hidden = service.send(&DraftDto { to: Vec::new(), bcc: vec![contact("hidden@client.example")], reply_to_message: None, ..draft.clone() });
+        let kept = hidden.ok().and_then(|sent| sent.message);
+        assert_eq!(kept.map(|message| message.to), Some("hidden@client.example".to_owned()), "a message to Bcc alone keeps its copy");
+
+        // The disk refuses the copy: the message still went, and says so.
+        let raw = folder.path().join("store").join("raw");
+        std::fs::remove_dir_all(&raw).and_then(|()| std::fs::write(&raw, b"")).unwrap_or_else(|error| unreachable!("block: {error}"));
+        let sent = service.send(&DraftDto { subject: "Another".to_owned(), attachments: Vec::new(), reply_to_message: None, ..draft });
+        assert!(matches!(&sent, Ok(SentDto { message: None, copy_problem: Some(_) })), "{sent:?}");
     }
 }
